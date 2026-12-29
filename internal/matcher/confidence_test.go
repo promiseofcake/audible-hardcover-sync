@@ -154,3 +154,26 @@ func TestBestMatch_ScoreNeverExceedsOne(t *testing.T) {
 		t.Errorf("score = %v, want <= 1.0", score)
 	}
 }
+
+func TestBestMatch_ScoresBestOfSeveralAuthors(t *testing.T) {
+	cands := []CandidateInfo{{Title: "Good Omens", Authors: []string{"Neil Gaiman", "Terry Pratchett"}}}
+	_, withAll, _ := BestMatch("Good Omens", "Terry Pratchett", cands)
+	_, firstOnly, _ := BestMatch("Good Omens", "Terry Pratchett", []CandidateInfo{{Title: "Good Omens", Author: "Neil Gaiman"}})
+	if withAll <= firstOnly {
+		t.Errorf("score with all authors = %v, want above first-author-only %v", withAll, firstOnly)
+	}
+	if withAll < 0.95 {
+		t.Errorf("score = %v, want >= 0.95 for exact title and a listed author", withAll)
+	}
+}
+
+func TestBestMatch_IgnoresSubtitleDifference(t *testing.T) {
+	_, score, _ := BestMatch("Project Hail Mary: A Novel", "Andy Weir", []CandidateInfo{{Title: "Project Hail Mary", Author: "Andy Weir"}})
+	if score < 0.95 {
+		t.Errorf("score = %v, want >= 0.95 when only the subtitle differs", score)
+	}
+	_, short, _ := BestMatch("It: A Novel", "Stephen King", []CandidateInfo{{Title: "It Ends with Us", Author: "Colleen Hoover"}})
+	if short >= 0.75 {
+		t.Errorf("short title score = %v, want well below a match", short)
+	}
+}

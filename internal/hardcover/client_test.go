@@ -861,9 +861,9 @@ func TestClient_FindBookByISBN_OnlyQueriesProvidedIDs(t *testing.T) {
 		name, isbn, asin string
 		wantVars         []string
 	}{
-		{name: "asin only", asin: "B08GB58KD5", wantVars: []string{"asin"}},
+		{name: "asin only", asin: "B08GB58KD5", wantVars: []string{"asin", "asinIDs", "platform"}},
 		{name: "isbn only", isbn: "9780593135204", wantVars: []string{"isbn"}},
-		{name: "both", isbn: "9780593135204", asin: "B08GB58KD5", wantVars: []string{"asin", "isbn"}},
+		{name: "both", isbn: "9780593135204", asin: "B08GB58KD5", wantVars: []string{"asin", "asinIDs", "isbn", "platform"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -909,5 +909,70 @@ func TestNew_BearerToken(t *testing.T) {
 		if got := New(in).token; got != "Bearer abc" {
 			t.Errorf("New(%q).token = %q, want %q", in, got, "Bearer abc")
 		}
+	}
+}
+
+func TestClient_FindBookByISBN_PrefersAudibleLinkedEdition(t *testing.T) {
+	// The ASIN is only on an Audible link to an audiobook edition that isn't
+	// the book's default: that edition is used, not the default.
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		if !strings.Contains(query, "book_mappings") {
+			t.Errorf("query doesn't check Audible links: %s", query)
+		}
+		ids, _ := vars["asinIDs"].([]any)
+		if len(ids) == 0 || ids[0] != "B08GB58KD5:us" {
+			t.Errorf("asinIDs = %v, want B08GB58KD5:us first", vars["asinIDs"])
+		}
+		if vars["platform"] != float64(AudiblePlatformID) {
+			t.Errorf("platform = %v, want %d", vars["platform"], AudiblePlatformID)
+		}
+		return map[string]any{
+			"editions": []map[string]any{},
+			"book_mappings": []map[string]any{{"book_id": 10, "edition": map[string]any{
+				"id": 55, "book_id": 10, "reading_format_id": 2,
+				"book": map[string]any{"default_audio_edition_id": 54},
+			}}},
+		}, nil
+	})
+	m, found, err := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
+	if err != nil || !found {
+		t.Fatalf("FindBookByISBN() = %+v, %v, %v", m, found, err)
+	}
+	if m.BookID != 10 || m.EditionID == nil || *m.EditionID != 55 || !m.Audiobook || !m.ASINLinked {
+		t.Errorf("FindBookByISBN() = %+v (edition %v), want book 10, linked audiobook edition 55", m, m.EditionID)
+	}
+}
+
+func TestClient_FindBookByISBN_ISBNOnPrintEdition(t *testing.T) {
+	// An ISBN match on a print edition falls back to the book's defaults,
+	// and isn't ASIN-linked, so the sync can offer an Audible import.
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		return map[string]any{"editions": []map[string]any{{
+			"id": 1, "book_id": 10, "reading_format_id": 1,
+			"book": map[string]any{"default_physical_edition_id": 1},
+		}}}, nil
+	})
+	m, found, err := c.FindBookByISBN(context.Background(), "9780593135204", "")
+	if err != nil || !found {
+		t.Fatalf("FindBookByISBN() = %+v, %v, %v", m, found, err)
+	}
+	if m.BookID != 10 || m.EditionID == nil || *m.EditionID != 1 || m.Audiobook || m.ASINLinked {
+		t.Errorf("FindBookByISBN() = %+v, want book 10, print edition 1, not audiobook", m)
+	}
+}
+
+func TestClient_FindBookByISBN_EditionASINCountsAsLinked(t *testing.T) {
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		return map[string]any{
+			"editions": []map[string]any{{"id": 7, "book_id": 3, "asin": "b08gb58kd5", "reading_format_id": 2}},
+			"book_mappings": []map[string]any{},
+		}, nil
+	})
+	m, _, err := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.ASINLinked || !m.Audiobook || *m.EditionID != 7 {
+		t.Errorf("FindBookByISBN() = %+v, want linked audiobook edition 7", m)
 	}
 }

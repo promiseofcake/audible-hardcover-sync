@@ -83,7 +83,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(schema + settingsSchema + actionsSchema); err != nil {
+	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
@@ -164,7 +164,7 @@ func (s *Store) Forget(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM sync_state WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("forget %q: %w", asin, err)
 	}
-	return nil
+	return s.ForgetEdition(asin)
 }
 
 func (s *Store) Upsert(bs BookState) error {

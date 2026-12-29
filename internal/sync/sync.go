@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/audible"
@@ -24,7 +25,7 @@ type AudibleClient interface {
 // run a sync pass, narrowed so this package can be tested against a fake.
 type HardcoverClient interface {
 	FindBookByISBN(ctx context.Context, isbn, asin string) (hardcover.BookMatch, bool, error)
-	FindDefaultEdition(ctx context.Context, bookID int64) (*int64, error)
+	FindDefaultEdition(ctx context.Context, bookID int64) (hardcover.BookMatch, error)
 	FindAudioEdition(ctx context.Context, bookID int64) (*int64, error)
 	SearchBooks(ctx context.Context, query string, perPage int) ([]hardcover.SearchResult, error)
 	FetchUserBooks(ctx context.Context) (map[int64]hardcover.UserBook, error)
@@ -319,25 +320,86 @@ func desiredStatus(item audible.LibraryItem) (status state.Status, statusID int,
 
 // resolveBookID returns a zero hardcover.BookMatch (with no error) when the
 // item cannot be matched and should be routed to the unmatched flow —
-// never an error in that case.
+// never an error in that case. Every match is recorded with its edition
+// (see state.EditionRecord), so later syncs reuse it and the Editions page
+// can offer Hardcover's Audible import for books whose audiobook edition
+// isn't linked to the ASIN.
 func resolveBookID(ctx context.Context, d Deps, item audible.LibraryItem, prior *state.BookState) (hardcover.BookMatch, error) {
 	if prior != nil && prior.HardcoverBookID != nil {
-		return hardcover.BookMatch{BookID: *prior.HardcoverBookID}, nil
+		return resolveCached(ctx, d, item, *prior.HardcoverBookID)
+	}
+	match, err := resolveNew(ctx, d, item)
+	if err == nil && match.BookID != 0 {
+		recordEdition(d, item, match)
+	}
+	return match, err
+}
+
+// resolveCached returns the book a previous sync or the user matched,
+// with its recorded edition. A book matched before editions were recorded,
+// or matched by hand, has its edition looked up once: by ISBN or ASIN when
+// that finds the same book, else from the book's defaults. A failed lookup
+// is only logged, and the book is used without an edition as before.
+func resolveCached(ctx context.Context, d Deps, item audible.LibraryItem, bookID int64) (hardcover.BookMatch, error) {
+	rec, err := d.Store.Edition(item.ASIN)
+	if err != nil {
+		slog.Error("read edition record", "asin", item.ASIN, "error", err)
+		return hardcover.BookMatch{BookID: bookID}, nil
+	}
+	if rec != nil && rec.BookID == bookID {
+		return hardcover.BookMatch{
+			BookID: bookID, EditionID: rec.EditionID, Audiobook: rec.Audiobook,
+			ASINLinked: rec.ASINLinked, Slug: rec.Slug,
+		}, nil
 	}
 
-	// Look up by ISBN and/or ASIN exactly. Most Audible items have only
-	// an ASIN, which Hardcover editions also carry.
-	isbn, _ := matcher.BestISBN(matcher.AudibleItem{ASIN: item.ASIN, ISBN13: item.ISBN13, ISBN10: item.ISBN10})
-	if isbn != "" || item.ASIN != "" {
-		// FindBookByISBN returns book_id AND edition_id (preferred audio)
-		// in a single query — no separate FindDefaultEdition call needed.
-		match, found, err := d.Hardcover.FindBookByISBN(ctx, isbn, item.ASIN)
-		if err != nil {
+	match, found, err := lookupIdentifiers(ctx, d, item)
+	if err == nil && (!found || match.BookID != bookID) {
+		match, err = d.Hardcover.FindDefaultEdition(ctx, bookID)
+		match.BookID = bookID
+	}
+	if err != nil {
+		if errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
 			return hardcover.BookMatch{}, err
 		}
-		if found {
-			return match, nil
-		}
+		slog.Error("look up edition of matched book", "asin", item.ASIN, "book_id", bookID, "error", err)
+		return hardcover.BookMatch{BookID: bookID}, nil
+	}
+	recordEdition(d, item, match)
+	return match, nil
+}
+
+func recordEdition(d Deps, item audible.LibraryItem, m hardcover.BookMatch) {
+	err := d.Store.SetEdition(state.EditionRecord{
+		ASIN: item.ASIN, BookID: m.BookID, EditionID: m.EditionID,
+		Audiobook: m.Audiobook, ASINLinked: m.ASINLinked, Slug: m.Slug,
+		Title: item.Title, Author: item.Author, CoverURL: item.CoverURL,
+	})
+	if err != nil {
+		slog.Error("record edition", "asin", item.ASIN, "error", err)
+	}
+}
+
+// lookupIdentifiers matches item exactly by ISBN and/or ASIN. Most
+// Audible items have only an ASIN, which Hardcover keeps on editions and
+// on its Audible links.
+func lookupIdentifiers(ctx context.Context, d Deps, item audible.LibraryItem) (hardcover.BookMatch, bool, error) {
+	isbn, _ := matcher.BestISBN(matcher.AudibleItem{ASIN: item.ASIN, ISBN13: item.ISBN13, ISBN10: item.ISBN10})
+	if isbn == "" && item.ASIN == "" {
+		return hardcover.BookMatch{}, false, nil
+	}
+	// FindBookByISBN returns book_id AND edition_id (preferred audio)
+	// in a single query — no separate FindDefaultEdition call needed.
+	return d.Hardcover.FindBookByISBN(ctx, isbn, item.ASIN)
+}
+
+func resolveNew(ctx context.Context, d Deps, item audible.LibraryItem) (hardcover.BookMatch, error) {
+	match, found, err := lookupIdentifiers(ctx, d, item)
+	if err != nil {
+		return hardcover.BookMatch{}, err
+	}
+	if found {
+		return match, nil
 	}
 
 	// Neither identifier is in Hardcover's catalog — try a
@@ -346,37 +408,65 @@ func resolveBookID(ctx context.Context, d Deps, item audible.LibraryItem, prior 
 	return resolveByFuzzyMatch(ctx, d, item)
 }
 
-// resolveByFuzzyMatch searches Hardcover by title and, if the best-scoring
-// candidate clears d.MatchConfidence, returns its book ID. Returns a zero
-// hardcover.BookMatch (with no error) whenever there's no confident match,
-// routing the item to the unmatched/manual-match flow exactly like a
-// failed ISBN lookup. When a book is matched, it also tries to find the
-// audiobook edition by ASIN (falling back to any edition with audio).
+// fuzzyQueries are the searches resolveByFuzzyMatch tries in order: title
+// and author first, since Hardcover's search weighs author names, so a
+// common title by the right author ranks above namesakes; then the title
+// alone, for books whose author Hardcover spells differently.
+func fuzzyQueries(item audible.LibraryItem) []string {
+	title := strings.TrimSpace(item.Title)
+	author := strings.TrimSpace(item.Author)
+	if author == "" {
+		return []string{title}
+	}
+	return []string{title + " " + author, title}
+}
+
+// resolveByFuzzyMatch searches Hardcover by title and author and, if the
+// best-scoring candidate clears d.MatchConfidence, returns its book ID.
+// Returns a zero hardcover.BookMatch (with no error) whenever there's no
+// confident match, routing the item to the unmatched/manual-match flow
+// exactly like a failed ISBN lookup. A matched book gets the edition from
+// its defaults, audiobook first. It isn't ASIN-linked: the ASIN lookup
+// already failed.
 func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) (hardcover.BookMatch, error) {
-	results, err := d.Hardcover.SearchBooks(ctx, item.Title, 10)
-	if err != nil {
-		return hardcover.BookMatch{}, err
-	}
-	if len(results) == 0 {
-		return hardcover.BookMatch{}, nil
-	}
-
-	candidates := make([]matcher.CandidateInfo, len(results))
-	for i, r := range results {
-		author := ""
-		if len(r.AuthorNames) > 0 {
-			author = r.AuthorNames[0]
+	for _, q := range fuzzyQueries(item) {
+		results, err := d.Hardcover.SearchBooks(ctx, q, 10)
+		if err != nil {
+			return hardcover.BookMatch{}, err
 		}
-		candidates[i] = matcher.CandidateInfo{Title: r.Title, Author: author}
-	}
+		if len(results) == 0 {
+			continue
+		}
 
-	idx, score, ok := matcher.BestMatch(item.Title, item.Author, candidates)
-	if !ok || score < d.MatchConfidence {
-		return hardcover.BookMatch{}, nil
-	}
+		candidates := make([]matcher.CandidateInfo, len(results))
+		for i, r := range results {
+			author := ""
+			if len(r.AuthorNames) > 0 {
+				author = r.AuthorNames[0]
+			}
+			candidates[i] = matcher.CandidateInfo{Title: r.Title, Author: author, Authors: r.AuthorNames}
+		}
 
-	bookID := results[idx].ID
-	// Try to find the audiobook edition for this fuzzy-matched book.
-	editionID, _ := d.Hardcover.FindDefaultEdition(ctx, bookID)
-	return hardcover.BookMatch{BookID: bookID, EditionID: editionID}, nil
+		idx, score, ok := matcher.BestMatch(item.Title, item.Author, candidates)
+		if !ok || score < d.MatchConfidence {
+			continue
+		}
+
+		bookID := results[idx].ID
+		match, err := d.Hardcover.FindDefaultEdition(ctx, bookID)
+		if err != nil {
+			if errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
+				return hardcover.BookMatch{}, err
+			}
+			slog.Error("find default edition", "asin", item.ASIN, "book_id", bookID, "error", err)
+			match = hardcover.BookMatch{}
+		}
+		match.BookID = bookID
+		match.ASINLinked = false
+		if match.Slug == "" {
+			match.Slug = results[idx].Slug
+		}
+		return match, nil
+	}
+	return hardcover.BookMatch{}, nil
 }

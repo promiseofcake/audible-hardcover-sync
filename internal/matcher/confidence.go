@@ -39,13 +39,49 @@ func NormalizeAuthor(author string) string {
 type CandidateInfo struct {
 	Title  string
 	Author string
+	// Authors, when set, lists every author Hardcover has for the book.
+	// The best-matching one is scored, so a book whose first listed
+	// contributor is a co-author, translator or illustrator still matches.
+	Authors []string
 }
 
 var jaroWinkler = metrics.NewJaroWinkler()
 
+// mainTitle drops a subtitle after a colon: "Dune: Deluxe Edition" →
+// "dune". Audible and Hardcover often disagree on whether the subtitle is
+// part of the title.
+func mainTitle(normalized string) string {
+	if i := strings.Index(normalized, ":"); i > 0 {
+		return strings.TrimSpace(normalized[:i])
+	}
+	return normalized
+}
+
+func titleSimilarity(a, b string) float64 {
+	na, nb := NormalizeTitle(a), NormalizeTitle(b)
+	best := strutil.Similarity(na, nb, jaroWinkler)
+	// Compare without subtitles too, but only when both titles still have
+	// a few words of their own, so "It: A Novel" can't match "It Ends".
+	ma, mb := mainTitle(na), mainTitle(nb)
+	if (ma != na || mb != nb) && len(ma) >= 4 && len(mb) >= 4 {
+		if s := strutil.Similarity(ma, mb, jaroWinkler); s > best {
+			best = s
+		}
+	}
+	return best
+}
+
 func titleAuthorScore(sourceTitle, sourceAuthor string, c CandidateInfo) (score, authorSim float64) {
-	titleSim := strutil.Similarity(NormalizeTitle(sourceTitle), NormalizeTitle(c.Title), jaroWinkler)
-	authorSim = strutil.Similarity(NormalizeAuthor(sourceAuthor), NormalizeAuthor(c.Author), jaroWinkler)
+	titleSim := titleSimilarity(sourceTitle, c.Title)
+	authors := c.Authors
+	if len(authors) == 0 {
+		authors = []string{c.Author}
+	}
+	for _, a := range authors {
+		if s := strutil.Similarity(NormalizeAuthor(sourceAuthor), NormalizeAuthor(a), jaroWinkler); s > authorSim {
+			authorSim = s
+		}
+	}
 	score = 0.7*titleSim + 0.3*authorSim
 	return score, authorSim
 }
