@@ -1,18 +1,21 @@
 import { useMemo } from 'react'
-import type { UnmatchedBook } from '../types'
+import type { AudibleImportResult, UnmatchedBook } from '../types'
 import { useDebouncedSearch } from '../hooks/useDebouncedSearch'
 import CoverThumb from './CoverThumb'
 import ResultCard, { ResultSkeleton } from './ResultCard'
-import { rankResults } from '../match'
+import { rankResults, searchPrefill } from '../match'
+import AddFromAudible from './AddFromAudible'
 
 interface ResolvePanelProps {
   book: UnmatchedBook
   onConfirm: (hardcoverBookId: number) => void
   confirming?: boolean
+  // Called after Hardcover imported the book from Audible and it was matched.
+  onImported?: (result: AudibleImportResult) => void
 }
 
-export default function ResolvePanel({ book, onConfirm, confirming = false }: ResolvePanelProps) {
-  const { query, setQuery, results, loading } = useDebouncedSearch(book.asin, book.title)
+export default function ResolvePanel({ book, onConfirm, confirming = false, onImported }: ResolvePanelProps) {
+  const { query, setQuery, results, loading } = useDebouncedSearch(book.asin, searchPrefill(book))
   const { ranked, bestFound } = useMemo(() => rankResults(results, book.title, book.author), [results, book.title, book.author])
 
   return (
@@ -35,7 +38,7 @@ export default function ResolvePanel({ book, onConfirm, confirming = false }: Re
         placeholder="Search Hardcover by title or author"
       />
       <p className="text-xs text-muted mt-2 mb-4">
-        Prefilled from Audible. Results update as you type.
+        Prefilled with the title and author from Audible. Results update as you type.
       </p>
 
       {loading && (
@@ -53,6 +56,16 @@ export default function ResolvePanel({ book, onConfirm, confirming = false }: Re
           <ResultCard key={r.id} result={r} best={bestFound && i === 0} onConfirm={onConfirm} confirming={confirming} />
         ))}
       </div>
+
+      {onImported && (
+        <div className="mt-6 pt-4 border-t border-line">
+          <p className="text-sm text-muted mb-3">
+            Not on Hardcover? Hardcover can add it from Audible, with the narrator, length and cover. If Hardcover has
+            exactly one book with this title and author, the audiobook is added to that book instead of a new one.
+          </p>
+          <AddFromAudible asin={book.asin} label="Add to Hardcover from Audible" onAdded={onImported} />
+        </div>
+      )}
     </div>
   )
 }

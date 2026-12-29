@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Status, UnmatchedBook } from '../types'
+import type { AudibleImportResult, Status, UnmatchedBook } from '../types'
 import { fetchUnmatched, fetchUnmatchedDetail, resolveMatch } from '../api'
 import Shelf from '../components/Shelf'
 import ResolvePanel from '../components/ResolvePanel'
@@ -58,6 +58,18 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {} }:
     }
   }
 
+  const handleImported = async (result: AudibleImportResult) => {
+    const title = selectedBook?.title
+    const added = title ? `Added “${title}” to Hardcover from Audible` : 'Added to Hardcover from Audible'
+    setToast(
+      result.linked === false
+        ? `${added}, but Hardcover didn't link it to the Audible book. It'll still sync.`
+        : `${added}. It'll be on your shelf after the next sync.`,
+    )
+    setSelectedAsin(null)
+    await reloadShelf()
+  }
+
   return (
     <div>
       <header className="flex items-baseline justify-between mb-7 flex-wrap gap-2">
@@ -94,7 +106,7 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {} }:
           )}
           {selectedBook !== null && (
             <div ref={panelRef} className="scroll-mt-4 min-w-0">
-              <ResolvePanel book={selectedBook} onConfirm={handleConfirm} confirming={confirming} />
+              <ResolvePanel book={selectedBook} onConfirm={handleConfirm} confirming={confirming} onImported={handleImported} />
             </div>
           )}
         </div>

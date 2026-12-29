@@ -55,6 +55,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/unmatched/{asin}", s.handleAPIUnmatchedDetail)
 	mux.HandleFunc("GET /api/search", s.handleAPISearch)
 	mux.HandleFunc("POST /api/resolve", s.handleAPIResolve)
+	mux.HandleFunc("POST /api/audible-import", s.handleAudibleImport)
+	mux.HandleFunc("GET /api/editions/missing", s.handleMissingEditions)
+	mux.HandleFunc("POST /api/editions/{asin}/dismiss", s.handleDismissEdition)
 	if s.svc != nil {
 		s.registerServiceRoutes(mux)
 	}

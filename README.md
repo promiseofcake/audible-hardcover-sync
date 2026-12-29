@@ -31,6 +31,11 @@
   Currently Reading.
 - **Matches it can't make alone wait for you.** The web UI suggests the
   likeliest Hardcover book; confirm it in one tap, on desktop or phone.
+- **Missing audiobooks can be added from Audible.** When Hardcover has no
+  audiobook edition for a book, or hasn't linked it to your Audible copy,
+  one tap has Hardcover import it from Audible as an edition of that book.
+  A book that isn't on Hardcover at all can be added from Matches. See
+  [Adding from Audible](#adding-from-audible).
 - **Choose which books sync.** On a shared Audible account, other
   people's books don't have to land on your shelves. Sync everything, skip
   shared books, or review them first on the Review page.
@@ -80,6 +85,7 @@ title-and-author search, and writes the result. See
   | `read:library` | Checking what's already on your shelf, including private entries |
   | `read:me:content` | Showing your username on the Setup page |
   | `write:library` | Adding books and updating status and reading progress |
+  | `write:catalog:append` | Optional: [adding audiobooks from Audible](#adding-from-audible) to Hardcover's catalog |
 
 ## Quick start
 
@@ -282,6 +288,38 @@ about waiting books: after each sync (default), once a day, once a week or
 Off. Each book is mentioned once, and a message always covers all new
 waiting books at once.
 
+## Adding from Audible
+
+Hardcover's catalog is edited by its users, and many audiobooks are
+missing, or are there without the Audible ASIN that would let the sync
+match them exactly. Hardcover can import an audiobook from Audible
+itself, with its title, narrators, length and cover, and the web UI
+offers that import in two places. Nothing is added unless you press the
+button: the import changes Hardcover's shared catalog, not just your
+library.
+
+- **Editions** lists synced books whose audiobook edition is missing on
+  Hardcover, or isn't linked to your Audible copy. **Add from Audible**
+  imports the audiobook as an edition of the book it's matched to, next to
+  its ebook and print editions. **View on Hardcover** opens the book, where
+  you can report anything else that's wrong (authors, duplicates) for a
+  librarian to fix. **Dismiss** hides a book from the list.
+- **Matches** offers **Add to Hardcover from Audible** under the search
+  results for a book that isn't on Hardcover. If Hardcover has exactly one
+  book with the same title and author, the audiobook is added to that book
+  instead of as a new one. The book is matched to the result and syncs on
+  the next run.
+
+An import that takes a while shows **Check again**, which reads its status
+without importing again. If Hardcover reuses an existing edition without
+linking it to the ASIN, the match is still saved and the book stays on
+Editions. Your Hardcover entry for a book keeps its current edition.
+
+The import needs a token with the `write:catalog:append` scope, which the
+**E-reader / sync client** preset may not include. Without it the button
+says so and nothing changes; create a token that adds that scope and save
+it under Setup.
+
 ## Finished books
 
 When a sync marks a book finished on Hardcover, you get a message with a
@@ -291,10 +329,15 @@ Finished books**.
 
 ## Sync behavior
 
-- **Matching priority.** The sync matches on ISBN/ASIN exactly first, then
-  falls back to a confidence-scored fuzzy title/author match. The fuzzy
-  threshold is set under **Setup → Preferences**: Strict (0.95, default),
-  Medium (0.75) or Loose (0.55).
+- **Matching priority.** The sync matches on ISBN/ASIN exactly first,
+  checking both Hardcover's edition records and its Audible links, and
+  keeps the audiobook edition that carries the ASIN. Otherwise it falls
+  back to a confidence-scored fuzzy match, searching Hardcover by title
+  and author, then by title alone. Every listed author counts, and a
+  subtitle on one side only doesn't. The fuzzy threshold is set under
+  **Setup → Preferences**: Strict (0.95, default), Medium (0.75) or Loose
+  (0.55). The edition chosen for each book is remembered, including books
+  matched by hand.
 - **Existing entries only move forward.** If a book is already in your
   Hardcover library, its status is never downgraded and Read or Did Not
   Finish entries keep their status:

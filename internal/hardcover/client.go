@@ -194,6 +194,9 @@ func (c *Client) do(ctx context.Context, query string, variables map[string]any,
 	// into out, ensures a non-2xx response is never mistaken for success —
 	// which matters most for callers (like UpsertUserBook's mutations) that
 	// pass out == nil and would otherwise have no other failure signal.
+	if resp.StatusCode == http.StatusForbidden && bytes.Contains(respBody, []byte("insufficient_scope")) {
+		return fmt.Errorf("%w: %s", ErrInsufficientScope, missingScope(respBody))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("graphql request failed: status %d: %s", resp.StatusCode, string(respBody))
 	}
@@ -211,6 +214,18 @@ func (c *Client) do(ctx context.Context, query string, variables map[string]any,
 		}
 	}
 	return nil
+}
+
+// missingScope reads the scope Hardcover named in an insufficient_scope
+// answer, {"error":"insufficient_scope","scope":"write:catalog:append"}.
+func missingScope(body []byte) string {
+	var b struct {
+		Scope string `json:"scope"`
+	}
+	if json.Unmarshal(body, &b) == nil && b.Scope != "" {
+		return b.Scope
+	}
+	return "unknown scope"
 }
 
 func (c *Client) Me(ctx context.Context) (userID int64, username string, err error) {

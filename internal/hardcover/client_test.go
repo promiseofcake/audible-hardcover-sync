@@ -964,7 +964,7 @@ func TestClient_FindBookByISBN_ISBNOnPrintEdition(t *testing.T) {
 func TestClient_FindBookByISBN_EditionASINCountsAsLinked(t *testing.T) {
 	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
 		return map[string]any{
-			"editions": []map[string]any{{"id": 7, "book_id": 3, "asin": "b08gb58kd5", "reading_format_id": 2}},
+			"editions":      []map[string]any{{"id": 7, "book_id": 3, "asin": "b08gb58kd5", "reading_format_id": 2}},
 			"book_mappings": []map[string]any{},
 		}, nil
 	})

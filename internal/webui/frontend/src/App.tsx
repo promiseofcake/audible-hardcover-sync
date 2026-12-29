@@ -3,6 +3,7 @@ import type { Status } from './types'
 import { fetchStatus } from './api'
 import MatchesPage from './pages/MatchesPage'
 import ReviewPage from './pages/ReviewPage'
+import EditionsPage from './pages/EditionsPage'
 import SetupPage from './pages/SetupPage'
 import NotificationsPage from './pages/NotificationsPage'
 import StatusPill from './components/StatusPill'
@@ -12,6 +13,7 @@ import VersionFooter from './components/VersionFooter'
 const tabs = [
   { id: 'matches', label: 'Matches' },
   { id: 'review', label: 'Review' },
+  { id: 'editions', label: 'Editions' },
   { id: 'setup', label: 'Setup' },
   { id: 'notifications', label: 'Notifications' },
 ] as const
@@ -71,7 +73,7 @@ export default function App() {
         </a>
         <StatusPill status={status} />
       </header>
-      <nav className="flex items-center gap-1 mb-6 sm:mb-8 border-b border-line">
+      <nav className="flex items-center gap-1 mb-6 sm:mb-8 border-b border-line overflow-x-auto">
         {tabs.map((t) => (
           <a
             key={t.id}
@@ -94,6 +96,7 @@ export default function App() {
       <main key={active} className="fade-in">
         {active === 'matches' && <MatchesPage status={status} onSyncStarted={refresh} />}
         {active === 'review' && <ReviewPage onChanged={refresh} />}
+        {active === 'editions' && <EditionsPage />}
         {active === 'setup' && <SetupPage status={status} onChanged={refresh} />}
         {active === 'notifications' && <NotificationsPage />}
       </main>

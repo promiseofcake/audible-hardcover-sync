@@ -66,3 +66,23 @@ export interface RemovePreview {
   deletes: string[]
   alsoDeletes: string[]
 }
+
+export interface MissingEdition {
+  asin: string
+  title: string
+  author: string
+  coverUrl?: string
+  hardcoverBookId: number
+  slug?: string
+  // True when Hardcover has an audiobook edition that isn't linked to this
+  // Audible book, false when it has none.
+  hasAudiobook: boolean
+}
+
+export interface AudibleImportResult {
+  status: 'added' | 'pending'
+  hardcoverBookId?: number
+  editionId?: number
+  slug?: string
+  linked?: boolean
+}
