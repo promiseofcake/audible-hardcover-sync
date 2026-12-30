@@ -400,6 +400,15 @@ func resolveCached(ctx context.Context, d Deps, item audible.LibraryItem, bookID
 		slog.Error("look up edition of matched book", "asin", item.ASIN, "book_id", bookID, "error", err)
 		return known, nil
 	}
+	if rec != nil && rec.BookID == bookID && rec.Imported && rec.EditionID != nil && !match.ASINLinked {
+		// The user imported this audiobook edition. A default edition is
+		// weaker evidence than that, so keep the imported one and only
+		// note that it was checked.
+		if err := d.Store.SetEdition(*rec); err != nil {
+			slog.Error("record edition", "asin", item.ASIN, "error", err)
+		}
+		return known, nil
+	}
 	recordEdition(d, item, match)
 	return match, nil
 }

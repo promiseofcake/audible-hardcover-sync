@@ -222,3 +222,25 @@ func TestRun_PromotionUsesLinkedAudiobookEdition(t *testing.T) {
 		t.Errorf("status update = %+v (moved %v), want a switch to the linked edition 55", call, moved)
 	}
 }
+
+func TestRun_RefreshKeepsAnImportedEdition(t *testing.T) {
+	// The user imported audiobook edition 123, which Hardcover hasn't
+	// linked to the ASIN. A week later the refresh finds only the book's
+	// default audiobook 777, which is weaker evidence: 123 stays.
+	fh := newFakeHardcover()
+	fh.audioEditionByBook[30] = 777
+	store := newTestStore(t)
+	id, ed := int64(30), int64(123)
+	store.Upsert(state.BookState{ASIN: "B1", Status: state.StatusFinished, PercentComplete: 100, HardcoverBookID: &id})
+	store.SetEdition(state.EditionRecord{ASIN: "B1", BookID: 30, EditionID: &ed, Audiobook: true, Imported: true, Title: "Old"})
+	store.AgeEditionForTest("B1", 8*24*time.Hour)
+
+	runEditions(t, fh, store, audible.LibraryItem{ASIN: "B1", Title: "Old", IsFinished: true, PercentComplete: 100})
+	rec, _ := store.Edition("B1")
+	if rec == nil || rec.EditionID == nil || *rec.EditionID != 123 || !rec.Imported {
+		t.Errorf("edition record = %+v, want imported edition 123 kept", rec)
+	}
+	if time.Since(rec.UpdatedAt) > time.Hour {
+		t.Errorf("updated_at = %v, want refreshed so it isn't looked up every sync", rec.UpdatedAt)
+	}
+}
