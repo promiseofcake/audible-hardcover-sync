@@ -169,6 +169,7 @@ optional environment variables, set in `.env` or the service's
 |---|---|---|
 | `HARDCOVER_API_TOKEN` | | Your Hardcover API token, instead of setting it in the UI. When set, the UI can't change it. |
 | `CREDENTIALS_KEY` | | Opt-in: a passphrase that encrypts the saved Audible login and Hardcover token (AES-256-GCM). See [Credentials](#credentials). |
+| `LOG_LEVEL` | | Set to `debug` to log every Hardcover request and retry. |
 
 Everything the tool saves (`state.db`, `credentials.json` and
 `hardcover-token`) goes in the `/data` volume. To change the web UI's port, change the host side of the

@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -72,6 +73,11 @@ func New(token string) *Client {
 	retryClient.RetryWaitMax = 30 * time.Second
 	retryClient.CheckRetry = retryPolicy
 	retryClient.Backoff = retryablehttp.DefaultBackoff // exponential, respects Retry-After on 429
+	// retryablehttp logs every request at [DEBUG] by default; keep that
+	// for LOG_LEVEL=debug only.
+	if !strings.EqualFold(os.Getenv("LOG_LEVEL"), "debug") {
+		retryClient.Logger = nil
+	}
 
 	lim := newLimiter(fallbackRequestGap)
 	// Every response, a retried 429 included, updates the pacing, so the
@@ -152,19 +158,45 @@ func (c *Client) pace(ctx context.Context) error {
 // paceCost is pace for a request that costs cost requests: Hardcover
 // charges one per top-level field.
 func (c *Client) paceCost(ctx context.Context, cost int) error {
-	if err := c.limiter.dailyErr(time.Now()); err != nil {
-		return err
+	var gap time.Duration
+	if isBackground(ctx) {
+		gap = backgroundGap
 	}
-	if wait := c.limiter.waitFor(time.Now(), cost); wait > 0 {
+	for {
+		if err := c.limiter.dailyErr(time.Now()); err != nil {
+			return err
+		}
+		wait := c.limiter.reserve(time.Now(), cost, gap)
+		if wait <= 0 {
+			return nil
+		}
 		timer := time.NewTimer(wait)
-		defer timer.Stop()
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return nil
+}
+
+// backgroundGap is the least time between background requests (a
+// scheduled sync's lookups), per unit of cost: about 40 a minute, well
+// under the free tier's 60, so the sync doesn't run into 429s and leaves
+// room for the web UI.
+var backgroundGap = 1500 * time.Millisecond
+
+type backgroundKey struct{}
+
+// WithBackground marks ctx's requests as background work, which is paced
+// at backgroundGap instead of using Hardcover's burst.
+func WithBackground(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundKey{}, true)
+}
+
+func isBackground(ctx context.Context) bool {
+	b, _ := ctx.Value(backgroundKey{}).(bool)
+	return b
 }
 
 func (c *Client) do(ctx context.Context, query string, variables map[string]any, out any) error {

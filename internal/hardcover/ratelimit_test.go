@@ -176,3 +176,50 @@ func TestLimiter_RefillIsCappedAtBurst(t *testing.T) {
 		t.Errorf("cost 5 after an hour: wait %v, want 0", w)
 	}
 }
+
+func TestLimiter_ReserveSpacesBackgroundRequests(t *testing.T) {
+	l := newLimiter(0)
+	now := time.Now()
+	if w := l.reserve(now, 1, time.Second); w != 0 {
+		t.Fatalf("first reserve waited %v", w)
+	}
+	if w := l.reserve(now.Add(400*time.Millisecond), 2, time.Second); w != 1600*time.Millisecond {
+		t.Errorf("cost-2 reserve 400ms later = %v, want 1.6s", w)
+	}
+	// Foreground requests (no gap) aren't held back.
+	if w := l.reserve(now.Add(400*time.Millisecond), 1, 0); w != 0 {
+		t.Errorf("foreground reserve = %v, want 0", w)
+	}
+}
+
+func TestLimiter_ReserveCountsRequestsAgainstTheBucket(t *testing.T) {
+	// Two callers at once with 1 request left: the second waits for a
+	// refill instead of both drawing on the same request.
+	l := newLimiter(time.Second)
+	now := time.Now()
+	l.observe(headers(`"Free (JWT)";r=1;t=0`, `"Free (JWT)";q=60;w=60;burst=5`), now)
+	if w := l.reserve(now, 1, 0); w != 0 {
+		t.Fatalf("first reserve = %v", w)
+	}
+	if w := l.reserve(now, 1, 0); w <= 0 {
+		t.Errorf("second reserve with the bucket spent = %v, want a wait", w)
+	}
+}
+
+func TestClient_BackgroundContextIsPaced(t *testing.T) {
+	old := backgroundGap
+	backgroundGap = 60 * time.Millisecond
+	t.Cleanup(func() { backgroundGap = old })
+	c := New("t")
+	c.limiter = newLimiter(0)
+	ctx := WithBackground(context.Background())
+	start := time.Now()
+	for range 3 {
+		if err := c.pace(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := time.Since(start); d < 110*time.Millisecond {
+		t.Errorf("3 background requests took %v, want about 120ms", d)
+	}
+}

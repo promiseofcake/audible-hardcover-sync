@@ -120,6 +120,9 @@ type Result struct {
 // or Hardcover's daily request quota running out, returns a non-nil error.
 func Run(ctx context.Context, d Deps) (Result, error) {
 	var result Result
+	// A sync runs unattended: pace its Hardcover requests steadily below
+	// the rate limit instead of in bursts.
+	ctx = hardcover.WithBackground(ctx)
 
 	if !finishedOn(d) {
 		if err := clearFinished(d.Store); err != nil {
@@ -413,7 +416,7 @@ func needsRefresh(rec *state.EditionRecord) bool {
 // for unchanged books that have no record yet, and to refresh old
 // unlinked records. A large library synced before editions were recorded
 // fills in over a few syncs instead of spending its request quota at once.
-const maxEditionLookups = 25
+const maxEditionLookups = 10
 
 // maxExtraSearches caps how many title-only searches a sync makes after
 // a title-and-author search found books but no match.

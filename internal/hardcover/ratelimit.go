@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	gosync "sync"
 	"time"
 )
 
@@ -95,7 +96,11 @@ func parseRateLimitPolicy(header string) []rateLimitPolicy {
 // burst and daily quota are used automatically. When a response carries
 // no headers, it falls back to a fixed gap between requests.
 type limiter struct {
+	// mu guards everything below: the sync, web UI searches and an import
+	// share one client.
+	mu          gosync.Mutex
 	fallbackGap time.Duration
+	lastSent    time.Time
 
 	nextAllowed    time.Time
 	dailyResetAt   time.Time // non-zero while the daily quota is exhausted
@@ -115,6 +120,8 @@ func newLimiter(fallbackGap time.Duration) *limiter {
 
 // observe updates pacing from a response's headers, received at now.
 func (l *limiter) observe(h http.Header, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	for _, p := range parseRateLimitPolicy(h.Get("RateLimit-Policy")) {
 		if p.Name == dailyEntryName {
 			continue
@@ -196,8 +203,31 @@ func (l *limiter) waitFor(now time.Time, cost int) time.Duration {
 
 // dailyErr returns ErrDailyQuotaExhausted while the daily quota is used up.
 func (l *limiter) dailyErr(now time.Time) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.dailyResetAt.IsZero() || !now.Before(l.dailyResetAt) {
 		return nil
 	}
 	return fmt.Errorf("%w (resets in %s)", ErrDailyQuotaExhausted, l.dailyResetAt.Sub(now).Round(time.Second))
+}
+
+// reserve claims a slot for a request costing cost at now, waiting at
+// least minGap per unit of cost since the last request when minGap is set.
+// It returns 0 when the request may go now, having counted it against the
+// bucket so a concurrent caller sees it, or how long to wait otherwise.
+func (l *limiter) reserve(now time.Time, cost int, minGap time.Duration) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w := l.waitFor(now, cost)
+	if minGap > 0 && !l.lastSent.IsZero() {
+		w = max(w, l.lastSent.Add(time.Duration(cost)*minGap).Sub(now))
+	}
+	if w > 0 {
+		return w
+	}
+	l.lastSent = now
+	if l.haveRemaining {
+		l.remaining -= cost
+	}
+	return 0
 }
