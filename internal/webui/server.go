@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	gosync "sync"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
 	"github.com/kbuechl/audible-hardcover-sync/internal/state"
@@ -37,6 +38,9 @@ type Server struct {
 	testURL func(string) error
 
 	version string
+
+	// importJobs holds each ASIN's running or uncollected Audible import.
+	importJobs gosync.Map
 }
 
 // WithVersion sets the build version reported by /api/status.

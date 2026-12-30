@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	gosync "sync"
+	"time"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/app"
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
@@ -195,10 +195,26 @@ func checkSameOrigin(r *http.Request) error {
 	return nil
 }
 
-// importsInFlight holds the ASINs whose import request is running, so
-// two requests for one book (two tabs, a retry after a lost response)
-// can't both write to Hardcover's catalog.
-var importsInFlight gosync.Map
+// importJob is one Audible import or check running in the background. An
+// import can take longer than a reverse proxy waits (Hardcover's import, a
+// sync to wait out, rate limiting), so it runs detached from the request:
+// the request waits up to importJobWait and otherwise answers "pending",
+// and the browser checks again for the outcome.
+type importJob struct {
+	done       chan struct{}
+	status     int
+	body       any
+	finishedAt time.Time
+}
+
+// importJobWait is how long a request waits for its job before answering
+// "pending"; importJobLimit bounds a job; importOutcomeTTL is how long a
+// finished job's outcome waits for the browser to collect it.
+var (
+	importJobWait    = 15 * time.Second
+	importJobLimit   = 5 * time.Minute
+	importOutcomeTTL = 10 * time.Minute
+)
 
 // apiError is a handler outcome with a status code and a message.
 type apiError struct {
@@ -253,34 +269,74 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("asin is required"))
 		return
 	}
-	if _, busy := importsInFlight.LoadOrStore(req.ASIN, struct{}{}); busy {
-		writeError(w, http.StatusConflict, errors.New("this book is already being added: wait a moment and check again"))
-		return
-	}
-	defer importsInFlight.Delete(req.ASIN)
-
-	var status int
-	var body any
-	run := func() error {
-		status, body = s.importAudible(r.Context(), req)
-		return nil
-	}
-	if s.svc != nil {
-		if err := s.svc.Exclusive(r.Context(), run); errors.Is(err, app.ErrSyncRunning) {
-			writeError(w, http.StatusConflict, errors.New("a sync has been running for a while: try again when it finishes"))
-			return
-		} else if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
+	job := &importJob{done: make(chan struct{})}
+	if v, running := s.importJobs.LoadOrStore(req.ASIN, job); running {
+		prev := v.(*importJob)
+		select {
+		case <-prev.done:
+			s.importJobs.CompareAndDelete(req.ASIN, prev)
+			if time.Since(prev.finishedAt) < importOutcomeTTL {
+				writeImportOutcome(w, prev)
+				return
+			}
+			// Too old to be the answer the browser is waiting for: start over.
+			if v, running = s.importJobs.LoadOrStore(req.ASIN, job); running {
+				writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending"})
+				return
+			}
+		default:
+			// The first request's import is still running: never start a
+			// second one.
+			writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending"})
 			return
 		}
-	} else {
-		run()
 	}
-	if e, ok := body.(*apiError); ok {
+
+	base := s.syncCtx
+	if base == nil {
+		base = context.Background()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(base, importJobLimit)
+		defer cancel()
+		defer func() {
+			job.finishedAt = time.Now()
+			close(job.done)
+		}()
+		run := func() error {
+			job.status, job.body = s.importAudible(ctx, req)
+			return nil
+		}
+		if s.svc == nil {
+			run()
+			return
+		}
+		if err := s.svc.Exclusive(ctx, run); errors.Is(err, app.ErrSyncRunning) {
+			job.body = fail(http.StatusConflict, "a sync has been running for a while: try again when it finishes")
+		} else if err != nil {
+			job.body = fail(http.StatusInternalServerError, "%v", err)
+		}
+	}()
+
+	timer := time.NewTimer(importJobWait)
+	defer timer.Stop()
+	select {
+	case <-job.done:
+		s.importJobs.CompareAndDelete(req.ASIN, job)
+		writeImportOutcome(w, job)
+	case <-timer.C:
+		writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending"})
+	case <-r.Context().Done():
+		// The job carries on; the browser collects its outcome on a check.
+	}
+}
+
+func writeImportOutcome(w http.ResponseWriter, job *importJob) {
+	if e, ok := job.body.(*apiError); ok {
 		writeError(w, e.status, e.err)
 		return
 	}
-	writeJSON(w, status, body)
+	writeJSON(w, job.status, job.body)
 }
 
 func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (int, any) {

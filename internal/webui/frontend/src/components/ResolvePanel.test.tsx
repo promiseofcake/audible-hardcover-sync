@@ -134,3 +134,25 @@ describe('ResolvePanel Not wanted', () => {
     expect(screen.getByRole('button', { name: 'Not wanted' })).toBeInTheDocument()
   })
 })
+
+describe('AddFromAudible pending', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('checks a pending import again by itself', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const spy = vi.spyOn(api, 'importFromAudible')
+      .mockResolvedValueOnce({ status: 'pending' })
+      .mockResolvedValueOnce({ status: 'added', hardcoverBookId: 10, slug: 'dune', linked: true })
+    const onAdded = vi.fn()
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    render(<AddFromAudible asin="B08GB58KD5" label="Add to Hardcover from Audible" onAdded={onAdded} />)
+    await user.click(screen.getByRole('button', { name: 'Add to Hardcover from Audible' }))
+    await screen.findByRole('status')
+    await vi.advanceTimersByTimeAsync(5000)
+    await vi.waitFor(() => expect(onAdded).toHaveBeenCalled())
+    expect(spy).toHaveBeenLastCalledWith('B08GB58KD5', undefined, true)
+    vi.useRealTimers()
+  })
+})

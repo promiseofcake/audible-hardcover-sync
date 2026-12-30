@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 	gosync "sync"
+	"time"
 
 	"fmt"
 	"net/http"
@@ -378,8 +379,8 @@ func TestAudibleImport_ConcurrentRequestsImportOnce(t *testing.T) {
 	first := make(chan int)
 	go func() { first <- postImport(t, srv, `{"asin":"B08GB58KD5"}`).Code }()
 	<-imp.started
-	if rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusConflict {
-		t.Errorf("second request status = %d, want 409 while the first runs", rec.Code)
+	if rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusAccepted {
+		t.Errorf("second request status = %d, want 202 pending while the first runs", rec.Code)
 	}
 	close(imp.block)
 	if code := <-first; code != http.StatusOK {
@@ -488,5 +489,38 @@ func TestAudibleImport_LandedElsewhereIsRecordedAndNotRepeated(t *testing.T) {
 	}
 	if c, _ := store.ImportConflictFor("B0106GNI6K"); c != nil {
 		t.Errorf("conflict = %+v, want cleared once matched", c)
+	}
+}
+
+func TestAudibleImport_SlowImportAnswersPendingThenCheckCollectsIt(t *testing.T) {
+	// A proxy in front of the app would time out a long import. The
+	// request answers pending, the import carries on, and a check returns
+	// its outcome without importing again.
+	old := importJobWait
+	importJobWait = 50 * time.Millisecond
+	t.Cleanup(func() { importJobWait = old })
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
+	imp := &fakeImporter{res: hardcover.AudibleImport{Status: "created", BookID: 10, EditionID: 55, Slug: "dune", Linked: true}, block: make(chan struct{}), started: make(chan struct{})}
+	srv := New(store, imp)
+
+	rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	if got := decodeJSON[audibleImportResponse](t, rec); rec.Code != http.StatusAccepted || got.Status != "pending" {
+		t.Fatalf("slow import = %d %+v, want 202 pending", rec.Code, got)
+	}
+	close(imp.block)
+	var got audibleImportResponse
+	for i := 0; i < 50; i++ {
+		rec = postImport(t, srv, `{"asin":"B08GB58KD5","check":true}`)
+		if got = decodeJSON[audibleImportResponse](t, rec); got.Status != "pending" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rec.Code != http.StatusOK || got.Status != "added" || got.HardcoverBookID != 10 {
+		t.Errorf("check = %d %+v, want the import's outcome", rec.Code, got)
+	}
+	if len(imp.imports) != 1 {
+		t.Errorf("imports = %d, want 1", len(imp.imports))
 	}
 }

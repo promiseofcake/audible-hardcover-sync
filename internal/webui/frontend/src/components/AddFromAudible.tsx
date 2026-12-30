@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { AudibleImportResult } from '../types'
 import { hardcoverBookUrl, importFromAudible } from '../api'
 import { Button } from './ui'
@@ -14,6 +14,9 @@ interface AddFromAudibleProps {
   onAdded: (result: AudibleImportResult) => void
 }
 
+const autoPollMs = 5000
+const autoPollLimit = 60
+
 // AddFromAudible runs Hardcover's own Audible import for one book, which
 // adds the audiobook edition, with Audible's narrator, length and cover, to
 // Hardcover's shared catalog. It only runs when the user presses it.
@@ -26,6 +29,8 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, initially
   // Where Hardcover put an import that didn't become this audiobook.
   const [elsewhere, setElsewhere] = useState<AudibleImportResult | null>(null)
 
+  const [polls, setPolls] = useState(0)
+
   const run = async (check: boolean) => {
     setBusy(true)
     setError(null)
@@ -33,6 +38,7 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, initially
       const result = await importFromAudible(asin, hardcoverBookId, check)
       if (result.status === 'pending') {
         setPending(true)
+        setPolls((n) => n + 1)
       } else if (result.status === 'elsewhere') {
         setPending(false)
         setElsewhere(result)
@@ -47,6 +53,16 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, initially
       setBusy(false)
     }
   }
+
+  // While the import is pending, check on it every few seconds for about
+  // five minutes, so its outcome shows without pressing Check again.
+  useEffect(() => {
+    if (!pending || busy || error !== null || polls === 0 || polls > autoPollLimit) return
+    const timer = setTimeout(() => run(true), autoPollMs)
+    return () => clearTimeout(timer)
+    // run is recreated each render; polls drives the next check.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pending, busy, error, polls])
 
   return (
     <div className="flex flex-col gap-2 items-start">
