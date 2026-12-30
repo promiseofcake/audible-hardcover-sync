@@ -156,7 +156,7 @@ func TestImportQueue_PendingIsCheckedLaterNotReimported(t *testing.T) {
 	postImport(t, srv, `{"asin":"B08GB58KD5"}`)
 	drain(srv)
 	it := queued(t, store, "B08GB58KD5")
-	if it.Status != state.ImportQueued || !strings.Contains(it.Message, "still fetching") || it.NextTryAt.Before(time.Now().Add(time.Minute)) {
+	if it.Status != state.ImportChecking || !strings.Contains(it.Message, "still fetching") || it.NextTryAt.Before(time.Now().Add(time.Minute)) {
 		t.Fatalf("item = %+v, want queued to be checked later", it)
 	}
 	// When its turn comes again it is only checked.
@@ -375,13 +375,92 @@ func TestImportQueue_CancelAndClear(t *testing.T) {
 	if rec := postJSON(t, srv, "/api/import-queue/B000000001/cancel", ``); rec.Code != http.StatusConflict {
 		t.Errorf("cancel finished = %d, want 409", rec.Code)
 	}
-	if got := decodeJSON[map[string]int](t, postJSON(t, srv, "/api/import-queue/cancel", ``)); got["cancelled"] != 1 {
-		t.Errorf("cancel rest = %v, want 1", got)
+	if got := decodeJSON[map[string]int](t, postJSON(t, srv, "/api/import-queue/cancel", ``)); got["cancelled"] != 1 || got["carryOn"] != 0 {
+		t.Errorf("cancel rest = %v, want 1 cancelled", got)
 	}
+	// Clear keeps a failed import: it still needs the user.
 	if rec := postJSON(t, srv, "/api/import-queue/clear", ``); rec.Code != http.StatusNoContent {
 		t.Errorf("clear = %d", rec.Code)
 	}
+	if q, _ := store.ImportQueue(); len(q) != 1 {
+		t.Errorf("queue = %+v, want the failed import kept", q)
+	}
+	if rec := postJSON(t, srv, "/api/import-queue/B000000001/remove", ``); rec.Code != http.StatusNoContent {
+		t.Errorf("remove = %d %s", rec.Code, rec.Body)
+	}
 	if q, _ := store.ImportQueue(); len(q) != 0 {
 		t.Errorf("queue = %+v, want empty", q)
+	}
+}
+
+func TestImportQueue_SentImportCantBeStopped(t *testing.T) {
+	old := importPendingRecheck
+	importPendingRecheck = time.Hour
+	t.Cleanup(func() { importPendingRecheck = old })
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
+	imp := &fakeImporter{res: hardcover.AudibleImport{Pending: true}}
+	srv := New(store, imp)
+	postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	drain(srv) // sent; Hardcover is still fetching it
+	if rec := postJSON(t, srv, "/api/import-queue/B08GB58KD5/cancel", ``); rec.Code != http.StatusConflict {
+		t.Errorf("Don't add on a sent import = %d, want 409", rec.Code)
+	}
+	got := decodeJSON[map[string]int](t, postJSON(t, srv, "/api/import-queue/cancel", ``))
+	if got["cancelled"] != 0 || got["carryOn"] != 1 {
+		t.Errorf("Stop the rest = %v, want nothing cancelled and the sent import carrying on", got)
+	}
+	if it := queued(t, store, "B08GB58KD5"); it.Status != state.ImportChecking {
+		t.Errorf("item = %+v, want still being checked", it)
+	}
+	q, _ := srv.importQueueDTO()
+	if q.Checking != 1 || q.Items[0].Position != 0 {
+		t.Errorf("queue = %+v, want one checking, with no place in line", q)
+	}
+}
+
+func TestImportQueue_RestartAfterTheMatchWasSaved(t *testing.T) {
+	// The import finished and saved the book's match, then the app stopped
+	// before the queue recorded it. On restart the item is done, not
+	// "match changed".
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
+	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 10, EditionID: 55, Slug: "dune", Linked: true}}
+	srv := New(store, imp)
+	postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	if rec := doImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusOK {
+		t.Fatalf("import = %d %s", rec.Code, rec.Body)
+	}
+	if _, err := store.NextImport(time.Now()); err != nil { // running when it stopped
+		t.Fatal(err)
+	}
+	store.RequeueRunningImports()
+	drain(srv)
+	it := queued(t, store, "B08GB58KD5")
+	if it.Status != state.ImportDone || it.ResultBookID != 10 || it.EditionID != 55 {
+		t.Errorf("item = %+v, want done on book 10", it)
+	}
+	if len(imp.imports) != 1 {
+		t.Errorf("imports = %d, want the one before the restart only", len(imp.imports))
+	}
+}
+
+func TestImportQueue_PendingChecksDontUseTheFailureBudget(t *testing.T) {
+	oldPending, oldRetry := importPendingRecheck, importRetryAfter
+	importPendingRecheck, importRetryAfter = -time.Second, -time.Second
+	t.Cleanup(func() { importPendingRecheck, importRetryAfter = oldPending, oldRetry })
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
+	imp := &fakeImporter{res: hardcover.AudibleImport{Pending: true}}
+	srv := New(store, imp)
+	postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	for i := 0; i < maxImportAttempts+2; i++ {
+		srv.runNextImport(context.Background())
+	}
+	// The first time Hardcover can't be reached, the queue still retries.
+	imp.res, imp.err = hardcover.AudibleImport{}, errors.New("connection reset")
+	srv.runNextImport(context.Background())
+	if it := queued(t, store, "B08GB58KD5"); it.Status != state.ImportChecking || it.Failures != 1 {
+		t.Errorf("item = %+v, want checking again with 1 failure", it)
 	}
 }

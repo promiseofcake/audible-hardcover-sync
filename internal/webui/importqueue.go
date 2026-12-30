@@ -61,6 +61,14 @@ func (s *Server) runImportQueue(ctx context.Context) {
 	for {
 		for ctx.Err() == nil && s.runNextImport(ctx) {
 		}
+		// This is the only worker, and it is between imports: an item
+		// still marked running had its outcome lost (the database refused
+		// the write). Put it back, as a check if it was sent.
+		if n, err := s.store.RequeueRunningImports(); err != nil {
+			slog.Error("requeue running imports", "error", err)
+		} else if n > 0 {
+			slog.Warn("requeued imports whose outcome wasn't saved", "count", n)
+		}
 		wait := importIdleWait
 		if at, ok, err := s.store.NextImportDue(); err == nil && ok {
 			wait = max(time.Until(at), 0)
@@ -92,28 +100,25 @@ func (s *Server) runNextImport(ctx context.Context) bool {
 }
 
 func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
-	retry := func(after time.Duration, message string) {
-		if err := s.store.RetryImport(it.ASIN, time.Now().Add(after), message); err != nil {
-			slog.Error("requeue import", "asin", it.ASIN, "error", err)
-		}
+	retry := func(after time.Duration, message string, failed bool) {
+		saveQueue(it.ASIN, "requeue import", func() error {
+			return s.store.RetryImport(it.ASIN, time.Now().Add(after), message, failed)
+		})
 	}
 	finish := func(out state.ImportItem) {
 		out.ASIN, out.Attempts = it.ASIN, it.Attempts
-		if err := s.store.FinishImport(out); err != nil {
-			slog.Error("record import outcome", "asin", it.ASIN, "error", err)
-		}
+		saveQueue(it.ASIN, "record import outcome", func() error { return s.store.FinishImport(out) })
 		logImportOutcome(out)
 	}
 
 	release, busy := s.claimBook(it.ASIN, "import")
 	if busy != "" {
-		retry(importBusyRetry, "Waiting while this book is being changed")
+		retry(importBusyRetry, "Waiting while this book is being changed", false)
 		return
 	}
 	defer release()
 
-	if rb, err := s.store.ReviewBook(it.ASIN); err == nil && rb != nil && rb.Decision == state.DecisionNotWanted {
-		finish(state.ImportItem{Status: state.ImportFailed, Message: "Skipped: this book is marked Not wanted"})
+	if !s.importStillWanted(it, retry, finish) {
 		return
 	}
 
@@ -124,6 +129,17 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 		case err != nil:
 			body = fail(http.StatusInternalServerError, "%v", err)
 		case now != (matchState{matched: it.Matched, bookID: it.MatchBookID}):
+			// The match may have changed because this very import
+			// finished and the app stopped before the queue heard: then
+			// the audiobook is already there, on the book it's matched to.
+			if rec, err := s.store.Edition(it.ASIN); err == nil && rec != nil && rec.Imported && now.matched && rec.BookID == now.bookID {
+				res := audibleImportResponse{Status: "added", HardcoverBookID: rec.BookID, Slug: rec.Slug, Linked: rec.ASINLinked}
+				if rec.EditionID != nil {
+					res.EditionID = *rec.EditionID
+				}
+				body = res
+				return nil
+			}
 			body = fail(http.StatusConflict, "this book's match changed after it was queued, so nothing was imported: press Add again")
 		default:
 			actx, cancel := context.WithTimeout(ctx, importAttemptLimit)
@@ -141,6 +157,10 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 			err := s.svc.Exclusive(ctx, run)
 			if errors.Is(err, app.ErrSyncRunning) && ctx.Err() == nil {
 				_ = s.store.SetImportMessage(it.ASIN, "Waiting for the sync to finish")
+				// The sync may have changed the book meanwhile.
+				if !s.importStillWanted(it, retry, finish) {
+					return
+				}
 				continue
 			}
 			if ctx.Err() != nil {
@@ -171,19 +191,49 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 			// Hardcover is still fetching it: check again soon. The pending
 			// record means a check never imports twice, and gives up after
 			// a while (pendingReconcileAge).
-			retry(importPendingRecheck, "Hardcover is still fetching it from Audible")
+			retry(importPendingRecheck, "Hardcover is still fetching it from Audible", false)
 		default:
 			finish(state.ImportItem{Status: state.ImportFailed, Message: "unexpected import outcome " + b.Status})
 		}
 	case *apiError:
-		if b.retry && it.Attempts < maxImportAttempts {
-			retry(importRetryAfter, "Couldn't reach Hardcover; trying again shortly")
+		if b.retry && it.Failures+1 < maxImportAttempts {
+			retry(importRetryAfter, "Couldn't reach Hardcover; trying again shortly", true)
 			return
 		}
 		finish(state.ImportItem{Status: state.ImportFailed, Message: b.err.Error()})
 	default:
 		finish(state.ImportItem{Status: state.ImportFailed, Message: "the import didn't report an outcome"})
 	}
+}
+
+// importStillWanted checks, before an import is sent, that the book isn't
+// Not wanted. A decision that can't be read puts the import back to try
+// later rather than sending it. ok is false when the item was handled.
+func (s *Server) importStillWanted(it state.ImportItem, retry func(time.Duration, string, bool), finish func(state.ImportItem)) bool {
+	rb, err := s.store.ReviewBook(it.ASIN)
+	if err != nil {
+		slog.Error("read review book for import", "asin", it.ASIN, "error", err)
+		retry(importBusyRetry, "Couldn't read this book's Sync or Not wanted choice; trying again shortly", false)
+		return false
+	}
+	if rb != nil && rb.Decision == state.DecisionNotWanted {
+		finish(state.ImportItem{Status: state.ImportFailed, Message: "Skipped: this book is marked Not wanted"})
+		return false
+	}
+	return true
+}
+
+// saveQueue writes a queue change, trying a few times: a lost write would
+// leave the item running until the worker next finds it idle.
+func saveQueue(asin, what string, write func() error) {
+	var err error
+	for i := 0; i < 3; i++ {
+		if err = write(); err == nil {
+			return
+		}
+		time.Sleep(time.Duration(i+1) * 200 * time.Millisecond)
+	}
+	slog.Error(what, "asin", asin, "error", err)
 }
 
 // importItemDTO is one queued import as the browser sees it.
@@ -204,12 +254,22 @@ type importItemDTO struct {
 }
 
 type importQueueDTO struct {
-	Items     []importItemDTO `json:"items"`
-	Queued    int             `json:"queued"`
-	Running   int             `json:"running"`
-	Done      int             `json:"done"`
-	Elsewhere int             `json:"elsewhere"`
-	Failed    int             `json:"failed"`
+	Items []importItemDTO `json:"items"`
+	// Queued haven't been sent to Hardcover; Checking were sent and wait
+	// to be checked again.
+	Queued    int `json:"queued"`
+	Checking  int `json:"checking"`
+	Running   int `json:"running"`
+	Done      int `json:"done"`
+	Elsewhere int `json:"elsewhere"`
+	Failed    int `json:"failed"`
+}
+
+func toImportDTO(it state.ImportItem) importItemDTO {
+	return importItemDTO{
+		ASIN: it.ASIN, Title: it.Title, Author: it.Author, Status: it.Status, Message: it.Message,
+		HardcoverBookID: it.ResultBookID, EditionID: it.EditionID, Slug: it.Slug, Linked: it.Linked,
+	}
 }
 
 func (s *Server) importQueueDTO() (importQueueDTO, error) {
@@ -217,19 +277,24 @@ func (s *Server) importQueueDTO() (importQueueDTO, error) {
 	if err != nil {
 		return importQueueDTO{}, err
 	}
+	now := time.Now()
 	out := importQueueDTO{Items: make([]importItemDTO, 0, len(items))}
+	line := 0
 	for _, it := range items {
-		d := importItemDTO{
-			ASIN: it.ASIN, Title: it.Title, Author: it.Author, Status: it.Status, Message: it.Message,
-			HardcoverBookID: it.ResultBookID, EditionID: it.EditionID, Slug: it.Slug, Linked: it.Linked,
-		}
+		d := toImportDTO(it)
 		switch it.Status {
 		case state.ImportQueued:
 			out.Queued++
-			d.Position = out.Queued + out.Running
+			// Only an item that is due has a place in line; one waiting
+			// to try again says so in its message.
+			if !it.NextTryAt.After(now) {
+				line++
+				d.Position = line
+			}
+		case state.ImportChecking:
+			out.Checking++
 		case state.ImportRunning:
 			out.Running++
-			d.Position = out.Queued + out.Running
 		case state.ImportDone:
 			out.Done++
 		case state.ImportElsewhere:
@@ -252,9 +317,19 @@ func (s *Server) handleImportQueue(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQueuedImport(w http.ResponseWriter, r *http.Request) {
-	s.writeQueuedImport(w, r.PathValue("asin"))
+	it, err := s.store.QueuedImport(r.PathValue("asin"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if it == nil {
+		writeError(w, http.StatusNotFound, errors.New("this book isn't in the import queue"))
+		return
+	}
+	writeJSON(w, http.StatusOK, toImportDTO(*it))
 }
 
+// writeQueuedImport answers with the book's item and its place in line.
 func (s *Server) writeQueuedImport(w http.ResponseWriter, asin string) {
 	q, err := s.importQueueDTO()
 	if err != nil {
@@ -400,12 +475,13 @@ func (s *Server) handleCancelImports(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, err)
 		return
 	}
-	n, err := s.store.CancelQueuedImports()
+	n, carryOn, err := s.store.CancelQueuedImports()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"cancelled": n})
+	// carryOn imports were already sent, or are running: they finish.
+	writeJSON(w, http.StatusOK, map[string]int{"cancelled": n, "carryOn": carryOn})
 }
 
 // handleCancelImport removes one book's import if it is still waiting.
@@ -420,19 +496,38 @@ func (s *Server) handleCancelImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusConflict, errors.New("this import isn't waiting any more: it is running or finished"))
+		writeError(w, http.StatusConflict, errors.New("this import can't be stopped: it was already sent to Hardcover, or it has finished"))
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleClearImports removes finished imports from the list.
+// handleRemoveImport removes one finished import from the list.
+func (s *Server) handleRemoveImport(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
+	ok, err := s.store.RemoveFinishedImport(r.PathValue("asin"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		writeError(w, http.StatusConflict, errors.New("this import hasn't finished"))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleClearImports removes the imports that were added from the list;
+// failed ones stay until they are tried again or removed.
 func (s *Server) handleClearImports(w http.ResponseWriter, r *http.Request) {
 	if err := checkSameOrigin(r); err != nil {
 		writeError(w, http.StatusForbidden, err)
 		return
 	}
-	if err := s.store.ClearFinishedImports(); err != nil {
+	if err := s.store.ClearAddedImports(); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}

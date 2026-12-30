@@ -71,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/import-queue/cancel", s.handleCancelImports)
 	mux.HandleFunc("POST /api/import-queue/clear", s.handleClearImports)
 	mux.HandleFunc("POST /api/import-queue/{asin}/cancel", s.handleCancelImport)
+	mux.HandleFunc("POST /api/import-queue/{asin}/remove", s.handleRemoveImport)
 	mux.HandleFunc("GET /api/editions/missing", s.handleMissingEditions)
 	mux.HandleFunc("POST /api/editions/{asin}/dismiss", s.handleDismissEdition)
 	if s.svc != nil {
