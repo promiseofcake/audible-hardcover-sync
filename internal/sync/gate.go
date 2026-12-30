@@ -16,6 +16,9 @@ const (
 	ModeSkipShared    = "skip_shared"
 	ModeConfirmShared = "confirm_shared"
 	ModeConfirmAll    = "confirm_all"
+	// ModeConfirmUnsure holds own and shared books like ModeConfirmAll,
+	// but an own book whose match is clean syncs without waiting.
+	ModeConfirmUnsure = "confirm_unsure"
 )
 
 // Held reports whether an undecided book waits for the user's review under
@@ -25,7 +28,7 @@ func Held(mode string, shared bool, d state.Decision) bool {
 	if d != state.DecisionNone {
 		return false
 	}
-	return mode == ModeConfirmAll || (mode == ModeConfirmShared && shared)
+	return mode == ModeConfirmAll || mode == ModeConfirmUnsure || (mode == ModeConfirmShared && shared)
 }
 
 // allowed reports whether the sync may write item to Hardcover. A per-book
@@ -80,14 +83,37 @@ func seeReviewBook(store reviewStore, item audible.LibraryItem, status state.Sta
 }
 
 // markSynced gives an undecided book the Sync decision once it is on
-// Hardcover, so a later mode change never holds it back.
+// Hardcover, so a later mode change never holds it back. A decision made
+// since rb was read is kept.
 func markSynced(d Deps, item audible.LibraryItem, rb *state.ReviewBook) {
 	if decisionOf(rb) != state.DecisionNone {
 		return
 	}
-	if err := d.Store.SetDecision([]string{item.ASIN}, state.DecisionSync); err != nil {
+	if _, err := d.Store.ClaimSyncDecision(item.ASIN); err != nil {
 		slog.Error("record sync decision", "asin", item.ASIN, "error", err)
 	}
+}
+
+// recheckDecision reads the book's decision again just before the sync
+// writes to Hardcover, since the user may have changed it while the book
+// was looked up. A book let through as a clean match takes the Sync
+// decision first, and only if it is still undecided. ok is false when the
+// book must be left alone; errored says the decision couldn't be read.
+func recheckDecision(d Deps, item audible.LibraryItem, clean bool) (ok, errored bool) {
+	rb, err := d.Store.ReviewBook(item.ASIN)
+	if err != nil {
+		slog.Error("read review book", "asin", item.ASIN, "error", err)
+		return false, true
+	}
+	if clean {
+		cur, err := d.Store.ClaimSyncDecision(item.ASIN)
+		if err != nil {
+			slog.Error("record sync decision", "asin", item.ASIN, "error", err)
+			return false, true
+		}
+		return cur == state.DecisionSync, false
+	}
+	return allowed(d.SyncMode, item, rb), false
 }
 
 // recordAction logs a Hardcover write for "Remove from Hardcover". A

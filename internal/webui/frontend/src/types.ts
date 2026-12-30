@@ -44,7 +44,7 @@ export interface Preferences {
   syncInterval: string
   matchConfidence: 'strict' | 'medium' | 'loose'
   publicUrl: string
-  syncMode: 'all' | 'skip_shared' | 'confirm_shared' | 'confirm_all'
+  syncMode: 'all' | 'skip_shared' | 'confirm_shared' | 'confirm_unsure' | 'confirm_all'
   reviewNotify: 'after_sync' | 'daily' | 'weekly' | 'off'
   finishedNotify: 'on' | 'off'
 }
@@ -84,15 +84,53 @@ export interface MissingEdition {
   importPending?: boolean
 }
 
-export interface AudibleImportResult {
+// ImportItem is one Add from Audible in the saved import queue, which
+// runs one import at a time.
+export interface ImportItem {
+  asin: string
+  title: string
+  author: string
   // 'elsewhere': Hardcover put the import on another book or a non-audio
   // edition; nothing was matched, and message says what happened.
-  status: 'added' | 'pending' | 'elsewhere'
+  // 'checking': sent to Hardcover, waiting to be checked again; it can't
+  // be stopped any more.
+  status: 'queued' | 'checking' | 'running' | 'done' | 'elsewhere' | 'failed'
   message?: string
-  // Names a pending import; checks send it back.
-  operationId?: string
   hardcoverBookId?: number
   editionId?: number
   slug?: string
   linked?: boolean
+  // Place among the imports waiting, from 1.
+  position?: number
+}
+
+export interface ImportQueue {
+  items: ImportItem[]
+  queued: number
+  checking: number
+  running: number
+  done: number
+  elsewhere: number
+  failed: number
+}
+
+// AddMissingPreview is what Add all missing would queue, to confirm.
+export interface AddMissingPreview {
+  books: { asin: string; title: string; author: string; hardcoverBookId: number; hasAudiobook: boolean }[]
+  alreadyQueued: number
+  pending: number
+  elsewhere: number
+  notWanted: number
+}
+
+export interface AddMissingResult {
+  added: number
+  // Confirmed books that no longer fit, so weren't queued.
+  skipped: number
+}
+
+export interface CancelImportsResult {
+  cancelled: number
+  // Imports already sent to Hardcover, or running, which finish.
+  carryOn: number
 }

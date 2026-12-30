@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -83,6 +84,9 @@ type Deps struct {
 	// but no match (maxExtraSearches).
 	lookupBudget *int
 	searchBudget *int
+	// cleanPick is the held books "Confirm unsure books" looks up this
+	// sync, at most maxCleanChecks, longest unchecked first.
+	cleanPick map[string]bool
 }
 
 // spend takes one from budget, reporting whether any was left. A nil
@@ -149,6 +153,11 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 	var newlyUnmatched []state.BookState
 	lookups, searches := maxEditionLookups, maxExtraSearches
 	d.lookupBudget, d.searchBudget = &lookups, &searches
+	if d.SyncMode == ModeConfirmUnsure {
+		if d.cleanPick, err = pickCleanChecks(d.Store, items); err != nil {
+			slog.Error("choose books to check for a clean match", "error", err)
+		}
+	}
 
 	for _, item := range items {
 		status, statusID, ok := desiredStatus(item)
@@ -170,13 +179,29 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			result.Errored++ // decision unknown: no Hardcover writes
 			continue
 		}
+		var preResolved *hardcover.BookMatch
 		if !allowed(d.SyncMode, item, rb) {
-			if Held(d.SyncMode, item.Shared, decisionOf(rb)) {
-				result.Waiting++
-			} else {
-				result.Skipped++
+			held := Held(d.SyncMode, item.Shared, decisionOf(rb))
+			if held {
+				// Under "Confirm unsure books" a clean match doesn't
+				// wait: only the books that need the user are held.
+				m, isClean, err := cleanMatch(ctx, d, item, prior)
+				if errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
+					return result, err
+				}
+				if isClean {
+					preResolved = &m
+					held = false
+				}
 			}
-			continue
+			if preResolved == nil {
+				if held {
+					result.Waiting++
+				} else {
+					result.Skipped++
+				}
+				continue
+			}
 		}
 
 		if prior != nil && !prior.Unmatched && prior.Status == status && !progressedSince(item, status, prior) {
@@ -190,7 +215,13 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			continue
 		}
 
-		resolved, resolvedErr := resolveBookID(ctx, d, item, prior)
+		var resolved hardcover.BookMatch
+		var resolvedErr error
+		if preResolved != nil {
+			resolved = *preResolved
+		} else {
+			resolved, resolvedErr = resolveBookID(ctx, d, item, prior)
+		}
 		if resolvedErr != nil {
 			slog.Error("resolve hardcover book id", "asin", item.ASIN, "error", resolvedErr)
 			result.Errored++
@@ -223,6 +254,17 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 		}
 
 		bookID := resolved.BookID
+
+		// The lookups above can take a while: go by the decision as it
+		// stands now, not as it was when the book was first read.
+		if ok, errored := recheckDecision(d, item, preResolved != nil); !ok {
+			if errored {
+				result.Errored++
+			} else {
+				result.Skipped++
+			}
+			continue
+		}
 
 		// If the book is already in the user's Hardcover library (any
 		// status), never change its status, rating or dates. This means a
@@ -349,7 +391,7 @@ func desiredStatus(item audible.LibraryItem) (status state.Status, statusID int,
 // resolveBookID returns a zero hardcover.BookMatch (with no error) when the
 // item cannot be matched and should be routed to the unmatched flow —
 // never an error in that case. Every match is recorded with its edition
-// (see state.EditionRecord), so later syncs reuse it and the Editions page
+// (see state.EditionRecord), so later syncs reuse it and the Needs you page
 // can offer Hardcover's Audible import for books whose audiobook edition
 // isn't linked to the ASIN.
 func resolveBookID(ctx context.Context, d Deps, item audible.LibraryItem, prior *state.BookState) (hardcover.BookMatch, error) {
@@ -421,6 +463,81 @@ func needsRefresh(rec *state.EditionRecord) bool {
 	return !rec.ASINLinked && time.Since(rec.UpdatedAt) > editionRefreshAge
 }
 
+// CleanScore is the fuzzy match score of a clean match: the Strict match
+// confidence.
+const CleanScore = 0.95
+
+// maxCleanChecks caps how many held books a sync looks up to see whether
+// they match cleanly; the rest wait for a later sync.
+const maxCleanChecks = 25
+
+// pickCleanChecks chooses the held books this sync looks up for a clean
+// match: books new to the review list first, then the ones looked at
+// longest ago, so books that never match can't keep later ones from a
+// turn.
+func pickCleanChecks(store *state.Store, items []audible.LibraryItem) (map[string]bool, error) {
+	checked, err := store.CleanCheckTimes()
+	if err != nil {
+		return nil, err
+	}
+	type cand struct {
+		asin string
+		at   time.Time
+	}
+	var cands []cand
+	for _, item := range items {
+		if item.Shared {
+			continue
+		}
+		if _, _, ok := desiredStatus(item); !ok {
+			continue
+		}
+		at, known := checked[item.ASIN]
+		if !known {
+			// Decided books aren't in checked; skip them, but a book new
+			// to the list has no row yet and goes first.
+			if rb, err := store.ReviewBook(item.ASIN); err != nil {
+				return nil, err
+			} else if rb != nil {
+				continue
+			}
+		}
+		cands = append(cands, cand{item.ASIN, at})
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].at.Before(cands[j].at) })
+	pick := map[string]bool{}
+	for i := 0; i < len(cands) && i < maxCleanChecks; i++ {
+		pick[cands[i].asin] = true
+	}
+	return pick, nil
+}
+
+// cleanMatch looks up a book held by "Confirm unsure books" (shared books
+// stay held) and reports whether it matches cleanly: an audiobook edition
+// found by an identifier (the ASIN, its Audible link or the ISBN), or by a
+// Strict title and author match.
+// Lookups only read, and come out of a budget.
+func cleanMatch(ctx context.Context, d Deps, item audible.LibraryItem, prior *state.BookState) (hardcover.BookMatch, bool, error) {
+	if d.SyncMode != ModeConfirmUnsure || item.Shared || !d.cleanPick[item.ASIN] {
+		return hardcover.BookMatch{}, false, nil
+	}
+	m, err := resolveBookID(ctx, d, item, prior)
+	if err == nil || !errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
+		if merr := d.Store.MarkCleanChecked(item.ASIN, time.Now()); merr != nil {
+			slog.Error("record clean check", "asin", item.ASIN, "error", merr)
+		}
+	}
+	if err != nil {
+		if !errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
+			slog.Error("check for a clean match", "asin", item.ASIN, "error", err)
+		}
+		return hardcover.BookMatch{}, false, err
+	}
+	// An earlier match alone doesn't count: it may have been a loose one.
+	clean := m.BookID != 0 && m.Audiobook && !m.EditionUnknown && (m.Exact || m.ASINLinked || m.Score >= CleanScore)
+	return m, clean, nil
+}
+
 // maxEditionLookups caps how many optional edition lookups a sync makes:
 // for unchanged books that have no record yet, and to refresh old
 // unlinked records. A large library synced before editions were recorded
@@ -433,7 +550,7 @@ const maxExtraSearches = 25
 
 // backfillEdition records the edition of an unchanged, already matched
 // book that has no record yet, or refreshes an old unlinked one, within
-// the sync's lookup budget, so the Editions page lists it. Errors other
+// the sync's lookup budget, so the Needs you page lists it. Errors other
 // than the quota running out are logged by resolveCached and dropped.
 func backfillEdition(ctx context.Context, d Deps, item audible.LibraryItem, bookID int64) error {
 	rec, err := d.Store.Edition(item.ASIN)
@@ -555,6 +672,7 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 		}
 		match.BookID = bookID
 		match.ASINLinked = false
+		match.Score = score
 		if match.Slug == "" {
 			match.Slug = results[idx].Slug
 		}

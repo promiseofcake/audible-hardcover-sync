@@ -39,8 +39,10 @@ type Server struct {
 
 	version string
 
-	// importJobs holds each ASIN's running or uncollected Audible import.
-	importJobs gosync.Map
+	// testImporter replaces the Hardcover client in tests.
+	testImporter AudibleImporter
+	// queueWake tells the import queue's worker an import was queued.
+	queueWake chan struct{}
 	// bookOps marks a book busy with an import, a match, a Not wanted or a
 	// dismiss, so conflicting changes to one book don't run at once.
 	bookOps gosync.Map
@@ -53,7 +55,7 @@ func (s *Server) WithVersion(v string) *Server {
 }
 
 func New(store *state.Store, hc HardcoverSearcher) *Server {
-	return &Server{store: store, hc: hc}
+	return &Server{store: store, hc: hc, queueWake: make(chan struct{}, 1)}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -63,6 +65,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/search", s.handleAPISearch)
 	mux.HandleFunc("POST /api/resolve", s.handleAPIResolve)
 	mux.HandleFunc("POST /api/audible-import", s.handleAudibleImport)
+	mux.HandleFunc("GET /api/import-queue", s.handleImportQueue)
+	mux.HandleFunc("GET /api/import-queue/{asin}", s.handleQueuedImport)
+	mux.HandleFunc("GET /api/import-queue/add-missing", s.handleAddMissingPreview)
+	mux.HandleFunc("POST /api/import-queue/add-missing", s.handleAddAllMissing)
+	mux.HandleFunc("POST /api/import-queue/cancel", s.handleCancelImports)
+	mux.HandleFunc("POST /api/import-queue/clear", s.handleClearImports)
+	mux.HandleFunc("POST /api/import-queue/{asin}/cancel", s.handleCancelImport)
+	mux.HandleFunc("POST /api/import-queue/{asin}/remove", s.handleRemoveImport)
 	mux.HandleFunc("GET /api/editions/missing", s.handleMissingEditions)
 	mux.HandleFunc("POST /api/editions/{asin}/dismiss", s.handleDismissEdition)
 	if s.svc != nil {

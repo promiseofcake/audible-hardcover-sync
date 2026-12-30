@@ -11,7 +11,7 @@ interface AllCaughtUpProps {
   onSyncStarted: () => void
 }
 
-// AllCaughtUp is the Matches page when no book needs a manual match.
+// AllCaughtUp fills the Not matched yet section when no book needs a manual match.
 export default function AllCaughtUp({ status, onSyncStarted }: AllCaughtUpProps) {
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -39,7 +39,7 @@ export default function AllCaughtUp({ status, onSyncStarted }: AllCaughtUpProps)
       </span>
       <h2 className="font-serif text-2xl font-semibold">All caught up</h2>
       <p className="text-sm text-muted max-w-sm">
-        Nothing to resolve right now. Every book in your Audible library is matched on Hardcover.
+        Nothing needs you right now: no book is waiting for a match, an audiobook or your choice.
       </p>
       {last && !last.error && (
         <p className="font-mono text-xs text-muted">

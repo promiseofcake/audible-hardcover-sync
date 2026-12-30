@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import type { AudibleImportResult, UnmatchedBook } from '../types'
+import type { ImportItem, UnmatchedBook } from '../types'
 import { useDebouncedSearch } from '../hooks/useDebouncedSearch'
 import CoverThumb from './CoverThumb'
 import ResultCard, { ResultSkeleton } from './ResultCard'
@@ -12,7 +12,7 @@ interface ResolvePanelProps {
   onConfirm: (hardcoverBookId: number) => void
   confirming?: boolean
   // Called after Hardcover imported the book from Audible and it was matched.
-  onImported?: (result: AudibleImportResult) => void
+  onImported?: (result: ImportItem) => void
   // Marks the book Not wanted, so it leaves Matches and the sync skips it.
   onNotWanted?: () => void
   notWantedBusy?: boolean
@@ -79,7 +79,6 @@ export default function ResolvePanel({ book, onConfirm, confirming = false, onIm
             key={book.asin}
             asin={book.asin}
             label="Add to Hardcover from Audible"
-            initiallyPending={book.importPending}
             onAdded={onImported}
           />
         </div>

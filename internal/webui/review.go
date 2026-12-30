@@ -114,6 +114,14 @@ func (s *Server) handleReviewDecision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if d == state.DecisionNotWanted {
+		// A Not wanted book's waiting import is dropped.
+		for _, asin := range req.ASINs {
+			if _, err := s.store.CancelQueuedImport(asin); err != nil {
+				slog.Error("cancel queued import", "asin", asin, "error", err)
+			}
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
