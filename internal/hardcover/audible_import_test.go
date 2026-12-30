@@ -221,7 +221,7 @@ func TestImportAudible_NonAudiobookEditionFindsAudiobookByASIN(t *testing.T) {
 			return map[string]any{"editions": []map[string]any{{"id": 7, "book_id": 10, "reading_format_id": 4}}}, nil
 		}
 		return map[string]any{
-			"editions": []map[string]any{{"id": 8, "book_id": 12, "asin": "B0106GNI6K", "reading_format_id": 2, "book": map[string]any{"slug": "nazi-hunter-atlantis"}}},
+			"editions":      []map[string]any{{"id": 8, "book_id": 12, "asin": "B0106GNI6K", "reading_format_id": 2, "book": map[string]any{"slug": "nazi-hunter-atlantis"}}},
 			"book_mappings": []map[string]any{},
 		}, nil
 	})
