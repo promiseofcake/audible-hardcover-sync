@@ -517,3 +517,27 @@ func TestRun_ReviewStoreErrorSkipsBook(t *testing.T) {
 		t.Errorf("wrote to Hardcover: inserted %v progress %v", fh.inserted, fh.progress)
 	}
 }
+
+func TestRun_NotWantedDuringLookupIsKept(t *testing.T) {
+	for _, mode := range []string{"all", "confirm_unsure"} {
+		t.Run(mode, func(t *testing.T) {
+			fh := newFakeHardcover()
+			fh.byASIN = map[string]int64{"A1": 777}
+			store := newTestStore(t)
+			// The user marks the book Not wanted while the sync looks it up.
+			fh.onLookup = func(asin string) {
+				if err := store.SetDecision([]string{asin}, state.DecisionNotWanted); err != nil {
+					t.Error(err)
+				}
+			}
+			items := []audible.LibraryItem{{ASIN: "A1", Title: "Matched", IsFinished: true, PercentComplete: 100}}
+			res := runMode(t, mode, items, fh, store, &fakeNotifier{})
+			if len(fh.inserted) != 0 || res.Synced != 0 || res.Skipped != 1 {
+				t.Errorf("Result = %+v, inserted %v; want skipped, nothing inserted", res, fh.inserted)
+			}
+			if d := storedDecision(t, store, "A1"); d != state.DecisionNotWanted {
+				t.Errorf("decision = %q, want not_wanted kept", d)
+			}
+		})
+	}
+}

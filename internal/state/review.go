@@ -166,6 +166,31 @@ func (s *Store) SetDecision(asins []string, d Decision) error {
 	return tx.Commit()
 }
 
+// ClaimSyncDecision gives the book the Sync decision only if it is still
+// undecided, and returns the decision it has afterwards. A decision the
+// user made meanwhile is never overwritten.
+func (s *Store) ClaimSyncDecision(asin string) (Decision, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return DecisionNone, fmt.Errorf("claim sync decision: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE review_books SET decision = ? WHERE asin = ? AND decision = ''`, string(DecisionSync), asin); err != nil {
+		return DecisionNone, fmt.Errorf("claim sync decision %q: %w", asin, err)
+	}
+	var d string
+	if err := tx.QueryRow(`SELECT decision FROM review_books WHERE asin = ?`, asin).Scan(&d); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return DecisionNone, fmt.Errorf("claim sync decision: %w %q", ErrUnknownASIN, asin)
+		}
+		return DecisionNone, fmt.Errorf("claim sync decision %q: %w", asin, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return DecisionNone, fmt.Errorf("claim sync decision %q: %w", asin, err)
+	}
+	return Decision(d), nil
+}
+
 func (s *Store) queryReview(what, where string, args ...any) ([]ReviewBook, error) {
 	rows, err := s.db.Query(`SELECT `+reviewColumns+` FROM review_books WHERE `+where+` ORDER BY first_seen DESC, asin`, args...)
 	if err != nil {

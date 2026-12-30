@@ -45,6 +45,7 @@ type fakeHardcover struct {
 	identifierLookups  int                          // FindBookByISBN calls
 	userBooks          map[int64]hardcover.UserBook // pre-seeded cache for FetchUserBooks
 	inserted           map[int64]upsertCall         // bookID → call
+	onLookup           func(asin string)            // runs during FindBookByISBN
 	upsertErr          error
 	progress           map[int64]int // user_book id → progress_seconds set
 	progressErr        error
@@ -119,6 +120,9 @@ func newFakeHardcover() *fakeHardcover {
 
 func (f *fakeHardcover) FindBookByISBN(ctx context.Context, isbn, asin string) (hardcover.BookMatch, bool, error) {
 	f.identifierLookups++
+	if f.onLookup != nil {
+		f.onLookup(asin)
+	}
 	id, ok := f.byISBN[isbn]
 	if !ok || isbn == "" {
 		if aid, aok := f.byASIN[asin]; aok && asin != "" {

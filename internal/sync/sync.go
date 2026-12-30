@@ -247,6 +247,17 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 
 		bookID := resolved.BookID
 
+		// The lookups above can take a while: go by the decision as it
+		// stands now, not as it was when the book was first read.
+		if ok, errored := recheckDecision(d, item, preResolved != nil); !ok {
+			if errored {
+				result.Errored++
+			} else {
+				result.Skipped++
+			}
+			continue
+		}
+
 		// If the book is already in the user's Hardcover library (any
 		// status), never change its status, rating or dates. This means a
 		// book read in print and marked Read on Hardcover won't be
