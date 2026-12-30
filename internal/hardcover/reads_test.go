@@ -297,7 +297,7 @@ func TestClient_NullUserBookReads(t *testing.T) {
 	}
 }
 
-func TestClient_UserBookIDForBook(t *testing.T) {
+func TestClient_UserBookForBook(t *testing.T) {
 	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
 		if strings.Contains(query, "me") && !strings.Contains(query, "user_books(") {
 			return map[string]any{"me": []map[string]any{{"id": 42, "username": "reader"}}}, nil
@@ -306,14 +306,14 @@ func TestClient_UserBookIDForBook(t *testing.T) {
 			t.Errorf("userID = %v, want the token's own user", vars["userID"])
 		}
 		if vars["bookID"] == float64(77) {
-			return map[string]any{"user_books": []map[string]any{{"id": 300}}}, nil
+			return map[string]any{"user_books": []map[string]any{{"id": 300, "book_id": 77, "book": map[string]any{"title": "Dune", "slug": "dune"}}}}, nil
 		}
 		return map[string]any{"user_books": []map[string]any{}}, nil
 	})
-	if id, ok, err := c.UserBookIDForBook(context.Background(), 77); err != nil || !ok || id != 300 {
-		t.Errorf("UserBookIDForBook(77) = %d, %v, %v; want 300", id, ok, err)
+	if e, ok, err := c.UserBookForBook(context.Background(), 77); err != nil || !ok || e.ID != 300 || e.Slug != "dune" {
+		t.Errorf("UserBookForBook(77) = %+v, %v, %v; want entry 300 on dune", e, ok, err)
 	}
-	if _, ok, err := c.UserBookIDForBook(context.Background(), 78); err != nil || ok {
-		t.Errorf("UserBookIDForBook(78) = %v, %v; want not found", ok, err)
+	if _, ok, err := c.UserBookForBook(context.Background(), 78); err != nil || ok {
+		t.Errorf("UserBookForBook(78) = %v, %v; want not found", ok, err)
 	}
 }

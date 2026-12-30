@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { RemovePreview } from '../types'
 import { Button, Notice } from './ui'
 import { errorMessage } from './uiStyles'
+import { hardcoverBookUrl } from '../api'
 
 interface RemoveDialogProps {
   title: string
@@ -48,6 +49,19 @@ export default function RemoveDialog({ title, preview, onConfirm, onCancel }: Re
           <p className="text-sm text-burgundy font-semibold">
             The sync didn't add this entry, so this deletes your own Hardcover entry for the book, with everything on it.
             It can't be undone.
+          </p>
+        )}
+        {preview.unlogged && preview.targetTitle && (
+          <p className="text-sm">
+            It's your entry for{' '}
+            {preview.targetSlug ? (
+              <a className="underline" href={hardcoverBookUrl(preview.targetSlug)} target="_blank" rel="noreferrer">
+                “{preview.targetTitle}”
+              </a>
+            ) : (
+              <>“{preview.targetTitle}”</>
+            )}{' '}
+            on Hardcover.
           </p>
         )}
         {!preview.unlogged && preview.deletes.length > 0 && (

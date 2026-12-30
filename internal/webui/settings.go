@@ -44,7 +44,7 @@ type Service interface {
 	// Exclusive runs fn while no sync can run, or returns
 	// app.ErrSyncRunning when one is running.
 	Exclusive(ctx context.Context, fn func() error) error
-	Remove(ctx context.Context, asin string) error
+	Remove(ctx context.Context, asin, token string) error
 }
 
 // WithService adds the setup, sync and notification endpoints, and makes

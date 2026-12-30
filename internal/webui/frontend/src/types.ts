@@ -70,6 +70,11 @@ export interface RemovePreview {
   // The sync didn't add this entry (it was already on the shelf, or synced
   // before the app logged its writes), so Remove deletes the user's own.
   unlogged?: boolean
+  // The Hardcover book whose entry an unlogged Remove deletes.
+  targetTitle?: string
+  targetSlug?: string
+  // Names this plan; Remove needs it back and refuses a changed plan.
+  token: string
 }
 
 export interface MissingEdition {

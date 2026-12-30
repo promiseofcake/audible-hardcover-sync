@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -203,10 +204,21 @@ func (f *fakeRemover) FindBookByISBN(_ context.Context, _, _ string) (hardcover.
 	return hardcover.BookMatch{BookID: f.asinBook}, true, nil
 }
 
-func (f *fakeRemover) UserBookIDForBook(_ context.Context, bookID int64) (int64, bool, error) {
+func (f *fakeRemover) UserBookForBook(_ context.Context, bookID int64) (hardcover.LibraryEntry, bool, error) {
 	f.lookups = append(f.lookups, bookID)
 	id, ok := f.entries[bookID]
-	return id, ok, nil
+	return hardcover.LibraryEntry{ID: id, BookID: bookID, Title: "Book " + itoa(bookID)}, ok, nil
+}
+
+// confirmRemove does what the dialog does: preview, then Remove with the
+// preview's token.
+func confirmRemove(t *testing.T, a *App, asin string) error {
+	t.Helper()
+	p, err := a.PreviewRemove(context.Background(), asin)
+	if err != nil {
+		return err
+	}
+	return a.Remove(context.Background(), asin, p.Token)
 }
 
 func (f *fakeRemover) ClearReadFinishDate(_ context.Context, id int64) error {
@@ -268,6 +280,10 @@ func TestPreviewRemove(t *testing.T) {
 			a.removeHC = &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: tt.details}}
 			seedActions(t, a, tt.acts...)
 			got, err := a.PreviewRemove(context.Background(), "B1")
+			if got.Token == "" {
+				t.Error("preview has no token")
+			}
+			got.Token = ""
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -338,7 +354,7 @@ func TestRemove(t *testing.T) {
 			f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: tt.details}, failOn: tt.failOn}
 			a.removeHC = f
 			seedActions(t, a, tt.acts...)
-			err := a.Remove(context.Background(), "B1")
+			err := confirmRemove(t, a, "B1")
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Remove() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -360,14 +376,120 @@ func TestRemove(t *testing.T) {
 	}
 }
 
-func TestRemove_NoActions(t *testing.T) {
+func TestRemove_UnknownASINMakesNoHardcoverCalls(t *testing.T) {
 	a := newTestApp(t, nil)
-	a.removeHC = &fakeRemover{}
-	if _, err := a.PreviewRemove(context.Background(), "B1"); !errors.Is(err, ErrNotInLibrary) {
-		t.Errorf("PreviewRemove() error = %v, want ErrNotInLibrary", err)
+	f := &fakeRemover{asinBook: 88, entries: map[int64]int64{88: 400}}
+	a.removeHC = f
+	if _, err := a.PreviewRemove(context.Background(), "B1"); !errors.Is(err, state.ErrUnknownASIN) {
+		t.Errorf("PreviewRemove() error = %v, want ErrUnknownASIN", err)
 	}
-	if err := a.Remove(context.Background(), "B1"); !errors.Is(err, ErrNotInLibrary) {
-		t.Errorf("Remove() error = %v, want ErrNotInLibrary", err)
+	if err := a.Remove(context.Background(), "B1", "anything"); !errors.Is(err, state.ErrUnknownASIN) {
+		t.Errorf("Remove() error = %v, want ErrUnknownASIN", err)
+	}
+	if len(f.calls) != 0 || len(f.lookups) != 0 {
+		t.Errorf("Hardcover calls = %v, lookups = %v; want none", f.calls, f.lookups)
+	}
+}
+
+func TestRemove_TwiceKeepsTheOriginalEntry(t *testing.T) {
+	// The first Remove undoes a promotion; a second must not escalate to
+	// deleting the user's own entry once the log is gone.
+	a := newTestApp(t, nil)
+	book := int64(77)
+	f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {ReadIDs: []int64{5}}}, entries: map[int64]int64{77: 200}, asinBook: 77}
+	a.removeHC = f
+	seedActions(t, a, state.SyncAction{Kind: state.ActionPromoted, UserBookID: 200, PrevStatusID: hardcover.StatusWantToRead, PriorReadIDs: []int64{5}})
+	a.store.Upsert(state.BookState{ASIN: "B1", HardcoverBookID: &book})
+	p, err := a.PreviewRemove(context.Background(), "B1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Remove(context.Background(), "B1", p.Token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PreviewRemove(context.Background(), "B1"); !errors.Is(err, ErrNotSyncing) {
+		t.Errorf("second preview = %v, want ErrNotSyncing", err)
+	}
+	if err := a.Remove(context.Background(), "B1", p.Token); !errors.Is(err, ErrNotSyncing) {
+		t.Errorf("second Remove = %v, want ErrNotSyncing", err)
+	}
+	for _, c := range f.calls {
+		if c == "delete entry 200" {
+			t.Fatalf("calls = %v: the original entry was deleted", f.calls)
+		}
+	}
+}
+
+func TestRemove_StaleConfirmDeletesNothing(t *testing.T) {
+	a := newTestApp(t, nil)
+	f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {}}}
+	a.removeHC = f
+	seedActions(t, a, state.SyncAction{Kind: state.ActionReadStarted, UserBookID: 200, ReadID: 12})
+	p, err := a.PreviewRemove(context.Background(), "B1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The sync writes again before the confirm: the plan now differs.
+	a.store.RecordAction(state.SyncAction{ASIN: "B1", Kind: state.ActionInserted, UserBookID: 200})
+	if err := a.Remove(context.Background(), "B1", p.Token); !errors.Is(err, ErrRemovePlanChanged) {
+		t.Errorf("Remove(stale) = %v, want ErrRemovePlanChanged", err)
+	}
+	if err := a.Remove(context.Background(), "B1", ""); !errors.Is(err, ErrRemovePlanChanged) {
+		t.Errorf("Remove(no token) = %v, want ErrRemovePlanChanged", err)
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("calls = %v, want none", f.calls)
+	}
+}
+
+func TestRemove_StaleEditionRecordIsNotATarget(t *testing.T) {
+	// The book is matched to 77 now; an edition record from an earlier
+	// manual match still names 55, where the user has an unrelated entry.
+	a := newTestApp(t, nil)
+	book := int64(77)
+	a.store.SeeReviewBook(state.ReviewBook{ASIN: "B9", Title: "Dune", FirstSeen: time.Now()})
+	a.store.SetDecision([]string{"B9"}, state.DecisionSync)
+	a.store.Upsert(state.BookState{ASIN: "B9", HardcoverBookID: &book})
+	a.store.SetEdition(state.EditionRecord{ASIN: "B9", BookID: 55})
+	f := &fakeRemover{entries: map[int64]int64{55: 500}, details: map[int64]*hardcover.UserBookDetails{500: {}}}
+	a.removeHC = f
+	if _, err := a.PreviewRemove(context.Background(), "B9"); !errors.Is(err, ErrNotInLibrary) {
+		t.Errorf("PreviewRemove() = %v, want ErrNotInLibrary", err)
+	}
+	if slices.Contains(f.lookups, 55) {
+		t.Errorf("lookups = %v: the stale edition record's book was tried", f.lookups)
+	}
+}
+
+func TestRemove_EntriesOnTwoBooksAreRefused(t *testing.T) {
+	a := newTestApp(t, nil)
+	book := int64(77)
+	a.store.SeeReviewBook(state.ReviewBook{ASIN: "B9", Title: "Dune", FirstSeen: time.Now()})
+	a.store.SetDecision([]string{"B9"}, state.DecisionSync)
+	a.store.Upsert(state.BookState{ASIN: "B9", HardcoverBookID: &book})
+	f := &fakeRemover{asinBook: 88, entries: map[int64]int64{77: 300, 88: 400}}
+	a.removeHC = f
+	if _, err := a.PreviewRemove(context.Background(), "B9"); !errors.Is(err, ErrAmbiguousEntry) {
+		t.Errorf("PreviewRemove() = %v, want ErrAmbiguousEntry", err)
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("calls = %v, want none", f.calls)
+	}
+}
+
+func TestRemove_UnloggedPreviewNamesTheTarget(t *testing.T) {
+	a := newTestApp(t, nil)
+	book := int64(77)
+	a.store.SeeReviewBook(state.ReviewBook{ASIN: "B9", Title: "Dune", FirstSeen: time.Now()})
+	a.store.SetDecision([]string{"B9"}, state.DecisionSync)
+	a.store.Upsert(state.BookState{ASIN: "B9", HardcoverBookID: &book})
+	a.removeHC = &fakeRemover{entries: map[int64]int64{77: 300}, details: map[int64]*hardcover.UserBookDetails{300: {}}}
+	p, err := a.PreviewRemove(context.Background(), "B9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.TargetTitle != "Book 77" || !p.Unlogged {
+		t.Errorf("preview = %+v, want the target book named", p)
 	}
 }
 
@@ -385,7 +507,7 @@ func TestRemoveForgetsSyncState(t *testing.T) {
 	if err := a.store.Upsert(state.BookState{ASIN: "B1", Status: state.StatusFinished, HardcoverBookID: &bookID}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Remove(context.Background(), "B1"); err != nil {
+	if err := confirmRemove(t, a, "B1"); err != nil {
 		t.Fatal(err)
 	}
 	if bs, _ := a.store.Get("B1"); bs != nil {
@@ -405,14 +527,14 @@ func TestRemove_PromotedPartialFailureRetries(t *testing.T) {
 	f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {}}, failOn: "delete read 12"}
 	a.removeHC = f
 	seedActions(t, a, state.SyncAction{Kind: state.ActionPromoted, UserBookID: 200, PrevStatusID: hardcover.StatusWantToRead, CreatedReadIDs: []int64{11, 12}})
-	if err := a.Remove(context.Background(), "B1"); err == nil {
+	if err := confirmRemove(t, a, "B1"); err == nil {
 		t.Fatal("Remove() error = nil, want the read delete failure")
 	}
 	if has, _ := a.store.HasActions("B1"); !has {
 		t.Fatal("actions cleared after a failure, want kept for retry")
 	}
 	f.failOn, f.calls = "", nil
-	if err := a.Remove(context.Background(), "B1"); err != nil {
+	if err := confirmRemove(t, a, "B1"); err != nil {
 		t.Fatalf("retry Remove() error = %v", err)
 	}
 	if want := []string{"delete read 11", "delete read 12", "status 200 1"}; !reflect.DeepEqual(f.calls, want) {
@@ -456,7 +578,7 @@ func TestRemove_UnloggedSyncedBookDeletesTheLibraryEntry(t *testing.T) {
 	if !p.Unlogged || !reflect.DeepEqual(p.AlsoDeletes, want) {
 		t.Errorf("preview = %+v, want unlogged with %v", p, want)
 	}
-	if err := a.Remove(context.Background(), "B9"); err != nil {
+	if err := confirmRemove(t, a, "B9"); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(f.calls, []string{"delete entry 300"}) {
@@ -471,12 +593,14 @@ func TestRemove_UnloggedSyncedBookDeletesTheLibraryEntry(t *testing.T) {
 func TestRemove_UnloggedBookNotInTheLibrary(t *testing.T) {
 	a := newTestApp(t, nil)
 	book := int64(77)
+	a.store.SeeReviewBook(state.ReviewBook{ASIN: "B9", Title: "Dune", FirstSeen: time.Now()})
+	a.store.SetDecision([]string{"B9"}, state.DecisionSync)
 	a.store.Upsert(state.BookState{ASIN: "B9", HardcoverBookID: &book})
 	a.removeHC = &fakeRemover{}
 	if _, err := a.PreviewRemove(context.Background(), "B9"); !errors.Is(err, ErrNotInLibrary) {
 		t.Errorf("PreviewRemove() = %v, want ErrNotInLibrary", err)
 	}
-	if err := a.Remove(context.Background(), "B9"); !errors.Is(err, ErrNotInLibrary) {
+	if err := confirmRemove(t, a, "B9"); !errors.Is(err, ErrNotInLibrary) {
 		t.Errorf("Remove() = %v, want ErrNotInLibrary", err)
 	}
 }
@@ -498,7 +622,7 @@ func TestRemove_FindsTheEntryWhereHardcoverLinksTheASIN(t *testing.T) {
 	if _, err := a.PreviewRemove(context.Background(), "B9"); err != nil {
 		t.Fatalf("PreviewRemove() = %v", err)
 	}
-	if err := a.Remove(context.Background(), "B9"); err != nil {
+	if err := confirmRemove(t, a, "B9"); err != nil {
 		t.Fatalf("Remove() = %v", err)
 	}
 	if !reflect.DeepEqual(f.calls, []string{"delete entry 400"}) {
@@ -517,7 +641,7 @@ func TestRemove_BookWithNoSyncStateIsLookedUpByASIN(t *testing.T) {
 	if len(items) != 1 || !items[0].CanRemove {
 		t.Fatalf("items = %+v, want B9 removable", items)
 	}
-	if err := a.Remove(context.Background(), "B9"); err != nil {
+	if err := confirmRemove(t, a, "B9"); err != nil {
 		t.Fatalf("Remove() = %v", err)
 	}
 }

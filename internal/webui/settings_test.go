@@ -42,7 +42,7 @@ type fakeService struct {
 func (f *fakeService) PreviewRemove(_ context.Context, asin string) (app.RemovePreview, error) {
 	return f.preview, f.removeErr
 }
-func (f *fakeService) Remove(_ context.Context, asin string) error {
+func (f *fakeService) Remove(_ context.Context, asin, _ string) error {
 	f.removed = asin
 	return f.removeErr
 }
