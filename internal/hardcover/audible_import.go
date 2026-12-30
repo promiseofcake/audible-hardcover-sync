@@ -24,6 +24,21 @@ var (
 	ErrImportConflict = errors.New("hardcover audible import returned another book or edition")
 )
 
+// ImportConflict is an ErrImportConflict that says where the import
+// landed, so the user can look at that book on hardcover.app. BookID and
+// Slug are zero when Hardcover didn't say.
+type ImportConflict struct {
+	Reason    string
+	BookID    int64
+	EditionID int64
+	Slug      string
+}
+
+func (e *ImportConflict) Error() string { return ErrImportConflict.Error() + ": " + e.Reason }
+
+// Is makes errors.Is(err, ErrImportConflict) hold.
+func (e *ImportConflict) Is(target error) bool { return target == ErrImportConflict }
+
 // AudibleImport is the outcome of Hardcover's import of an Audible ASIN.
 // Pending means Hardcover is still fetching it: check again later with
 // CheckAudibleImport, without importing again.
@@ -97,7 +112,10 @@ func (c *Client) ImportAudible(ctx context.Context, asin string, bookID *int64) 
 		return AudibleImport{}, fmt.Errorf("%w: Hardcover reported %s", ErrImportFailed, status)
 	}
 	if up.Book != nil && bookID != nil && up.Book.ID != 0 && up.Book.ID != *bookID {
-		return AudibleImport{}, fmt.Errorf("%w: asked for book %d, got book %d", ErrImportConflict, *bookID, up.Book.ID)
+		if found, ok, err := c.FindAudibleEdition(ctx, asin, bookID); err == nil && ok {
+			return found, nil
+		}
+		return AudibleImport{}, &ImportConflict{Reason: fmt.Sprintf("asked for book %d, got book %d", *bookID, up.Book.ID), BookID: up.Book.ID}
 	}
 	editionID := int64(0)
 	if up.EditionID != nil {
@@ -220,11 +238,26 @@ func (c *Client) verifyImportedEdition(ctx context.Context, asin, status string,
 		return AudibleImport{Status: status, Pending: true}, nil
 	}
 	e := out.Editions[0]
-	if bookID != nil && e.BookID != *bookID {
-		return AudibleImport{}, fmt.Errorf("%w: edition %d is on book %d, not %d", ErrImportConflict, e.ID, e.BookID, *bookID)
+	var reason string
+	switch {
+	case bookID != nil && e.BookID != *bookID:
+		reason = fmt.Sprintf("edition %d is on book %d, not %d", e.ID, e.BookID, *bookID)
+	case !e.audiobook():
+		reason = fmt.Sprintf("edition %d isn't an audiobook", e.ID)
 	}
-	if !e.audiobook() {
-		return AudibleImport{}, fmt.Errorf("%w: edition %d isn't an audiobook", ErrImportConflict, e.ID)
+	if reason != "" {
+		// Hardcover can answer with an edition it already had (an ebook or
+		// print edition of a book it thinks is the same) while the
+		// audiobook sits elsewhere. Look for the audiobook by its ASIN
+		// before giving up.
+		if found, ok, err := c.FindAudibleEdition(ctx, asin, bookID); err == nil && ok {
+			return found, nil
+		}
+		conflict := &ImportConflict{Reason: reason, BookID: e.BookID, EditionID: e.ID}
+		if e.Book != nil {
+			conflict.Slug = e.Book.Slug
+		}
+		return AudibleImport{}, conflict
 	}
 	res := AudibleImport{Status: status, BookID: e.BookID, EditionID: e.ID}
 	if e.Book != nil {
@@ -261,4 +294,18 @@ func validASIN(asin string) bool {
 		}
 	}
 	return true
+}
+
+// FindAudibleEdition looks, read-only, for an audiobook edition of the
+// Audible asin on Hardcover, by its ASIN or its Audible link, on bookID
+// when it is set. ok is false when there is none.
+func (c *Client) FindAudibleEdition(ctx context.Context, asin string, bookID *int64) (AudibleImport, bool, error) {
+	m, found, err := c.FindBookByISBN(ctx, "", asin)
+	if err != nil || !found || !m.Audiobook || m.EditionID == nil {
+		return AudibleImport{}, false, err
+	}
+	if bookID != nil && m.BookID != *bookID {
+		return AudibleImport{}, false, nil
+	}
+	return AudibleImport{Status: "loaded", BookID: m.BookID, EditionID: *m.EditionID, Slug: m.Slug, Linked: m.ASINLinked}, true, nil
 }

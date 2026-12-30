@@ -180,14 +180,44 @@ func (a *App) syncDeps() (syncpkg.Deps, error) {
 }
 
 // Exclusive runs fn while no sync can start, for web UI writes that read
-// and save a book's sync state, like an Audible import. It returns
-// ErrSyncRunning instead of waiting when a sync is running.
-func (a *App) Exclusive(fn func() error) error {
-	if !a.running.TryLock() {
-		return ErrSyncRunning
+// and save a book's sync state, like an Audible import. When a sync is
+// running it waits for it to finish, up to maxSyncWait or until ctx is
+// done, and only then returns ErrSyncRunning.
+func (a *App) Exclusive(ctx context.Context, fn func() error) error {
+	if err := a.waitForSync(ctx); err != nil {
+		return err
 	}
 	defer a.running.Unlock()
 	return fn()
+}
+
+// maxSyncWait bounds how long a web UI write waits for a running sync.
+var maxSyncWait = 3 * time.Minute
+
+// waitForSync takes the sync lock, waiting for a running sync to finish
+// instead of failing at once. It returns ErrSyncRunning if the sync is
+// still running after maxSyncWait, or ctx's error if ctx ends first.
+func (a *App) waitForSync(ctx context.Context) error {
+	if a.running.TryLock() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, maxSyncWait)
+	defer cancel()
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return ErrSyncRunning
+			}
+			return ctx.Err()
+		case <-tick.C:
+			if a.running.TryLock() {
+				return nil
+			}
+		}
+	}
 }
 
 // ResetSync forgets every book's sync history so the next sync re-checks

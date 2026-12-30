@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS pending_imports (
     asin TEXT PRIMARY KEY,
     book_id INTEGER,
     started_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS import_conflicts (
+    asin TEXT PRIMARY KEY,
+    book_id INTEGER,
+    edition_id INTEGER,
+    slug TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    at TEXT NOT NULL
 );`
 
 const editionColumns = `asin, book_id, edition_id, audiobook, asin_linked, slug, title, author, cover_url, dismissed, updated_at, imported`
@@ -148,6 +156,9 @@ func (s *Store) MatchImported(asin string, expectBookID *int64, bookID int64, cl
 	}
 	if _, err := tx.Exec(`DELETE FROM pending_imports WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("clear pending import %q: %w", asin, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM import_conflicts WHERE asin = ?`, asin); err != nil {
+		return fmt.Errorf("clear import conflict %q: %w", asin, err)
 	}
 	return tx.Commit()
 }
@@ -251,7 +262,67 @@ func (s *Store) ForgetEdition(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM book_editions WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("forget edition %q: %w", asin, err)
 	}
+	if err := s.ClearImportConflict(asin); err != nil {
+		return err
+	}
 	return s.ClearPendingImport(asin)
+}
+
+// ImportConflict is an Audible import that Hardcover put somewhere other
+// than an audiobook edition of the right book. It is kept so a second
+// press checks where things stand instead of importing again.
+type ImportConflict struct {
+	ASIN      string
+	BookID    *int64
+	EditionID *int64
+	Slug      string
+	Reason    string
+	At        time.Time
+}
+
+// SetImportConflict records where asin's import landed.
+func (s *Store) SetImportConflict(c ImportConflict) error {
+	_, err := s.db.Exec(`
+		INSERT INTO import_conflicts (asin, book_id, edition_id, slug, reason, at) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(asin) DO UPDATE SET book_id = excluded.book_id, edition_id = excluded.edition_id,
+			slug = excluded.slug, reason = excluded.reason, at = excluded.at`,
+		c.ASIN, c.BookID, c.EditionID, c.Slug, c.Reason, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("set import conflict %q: %w", c.ASIN, err)
+	}
+	return nil
+}
+
+// ImportConflictFor returns asin's recorded import conflict, nil when
+// there is none.
+func (s *Store) ImportConflictFor(asin string) (*ImportConflict, error) {
+	c := ImportConflict{ASIN: asin}
+	var bookID, editionID sql.NullInt64
+	var at string
+	err := s.db.QueryRow(`SELECT book_id, edition_id, slug, reason, at FROM import_conflicts WHERE asin = ?`, asin).
+		Scan(&bookID, &editionID, &c.Slug, &c.Reason, &at)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get import conflict %q: %w", asin, err)
+	}
+	if bookID.Valid {
+		c.BookID = &bookID.Int64
+	}
+	if editionID.Valid {
+		c.EditionID = &editionID.Int64
+	}
+	c.At, _ = time.Parse(time.RFC3339, at)
+	return &c, nil
+}
+
+// ClearImportConflict forgets asin's import conflict.
+func (s *Store) ClearImportConflict(asin string) error {
+	if _, err := s.db.Exec(`DELETE FROM import_conflicts WHERE asin = ?`, asin); err != nil {
+		return fmt.Errorf("clear import conflict %q: %w", asin, err)
+	}
+	return nil
 }
 
 func prefixed(prefix, columns string) string {

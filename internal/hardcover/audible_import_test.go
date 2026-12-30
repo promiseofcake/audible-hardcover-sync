@@ -209,3 +209,47 @@ func TestImportAudible_UnexpectedStatusIsAnError(t *testing.T) {
 		t.Fatalf("ImportAudible() error = %v, want ErrImportFailed", err)
 	}
 }
+
+func TestImportAudible_NonAudiobookEditionFindsAudiobookByASIN(t *testing.T) {
+	// Hardcover answers with the Kindle edition of a book it thinks is the
+	// same, but the ASIN's audiobook edition exists: use that.
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		switch {
+		case strings.Contains(query, "upsert_book"):
+			return map[string]any{"upsert_book": map[string]any{"status": "loaded", "edition_id": 7}}, nil
+		case strings.Contains(query, "VerifyImportedEdition"):
+			return map[string]any{"editions": []map[string]any{{"id": 7, "book_id": 10, "reading_format_id": 4}}}, nil
+		}
+		return map[string]any{
+			"editions": []map[string]any{{"id": 8, "book_id": 12, "asin": "B0106GNI6K", "reading_format_id": 2, "book": map[string]any{"slug": "nazi-hunter-atlantis"}}},
+			"book_mappings": []map[string]any{},
+		}, nil
+	})
+	got, err := c.ImportAudible(context.Background(), "B0106GNI6K", nil)
+	if err != nil {
+		t.Fatalf("ImportAudible() error = %v", err)
+	}
+	if got.BookID != 12 || got.EditionID != 8 || got.Slug != "nazi-hunter-atlantis" {
+		t.Errorf("ImportAudible() = %+v, want the audiobook edition 8 on book 12", got)
+	}
+}
+
+func TestImportAudible_ConflictSaysWhereItLanded(t *testing.T) {
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		switch {
+		case strings.Contains(query, "upsert_book"):
+			return map[string]any{"upsert_book": map[string]any{"status": "loaded", "edition_id": 30497449}}, nil
+		case strings.Contains(query, "VerifyImportedEdition"):
+			return map[string]any{"editions": []map[string]any{{"id": 30497449, "book_id": 55, "reading_format_id": 4, "book": map[string]any{"slug": "i-am-cowboy"}}}}, nil
+		}
+		return map[string]any{"editions": []map[string]any{}, "book_mappings": []map[string]any{}}, nil
+	})
+	_, err := c.ImportAudible(context.Background(), "B0106GNI6K", nil)
+	var conflict *ImportConflict
+	if !errors.As(err, &conflict) || !errors.Is(err, ErrImportConflict) {
+		t.Fatalf("ImportAudible() error = %v, want an ImportConflict", err)
+	}
+	if conflict.BookID != 55 || conflict.Slug != "i-am-cowboy" || conflict.EditionID != 30497449 {
+		t.Errorf("conflict = %+v", conflict)
+	}
+}

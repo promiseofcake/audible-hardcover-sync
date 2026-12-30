@@ -83,7 +83,10 @@ export interface MissingEdition {
 }
 
 export interface AudibleImportResult {
-  status: 'added' | 'pending'
+  // 'elsewhere': Hardcover put the import on another book or a non-audio
+  // edition; nothing was matched, and message says what happened.
+  status: 'added' | 'pending' | 'elsewhere'
+  message?: string
   hardcoverBookId?: number
   editionId?: number
   slug?: string

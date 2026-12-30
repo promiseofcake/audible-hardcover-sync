@@ -14,3 +14,17 @@ func (s *Store) AgeEditionForTest(asin string, age time.Duration) error {
 	}
 	return nil
 }
+
+// HoldWriteLockForTest opens a write transaction, as a sync saving a book
+// does, and holds it until release is called. For tests in other packages.
+func (s *Store) HoldWriteLockForTest() (release func(), err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE review_books SET title = title`); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return func() { tx.Commit() }, nil
+}

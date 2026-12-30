@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { AudibleImportResult } from '../types'
-import { importFromAudible } from '../api'
+import { hardcoverBookUrl, importFromAudible } from '../api'
 import { Button } from './ui'
 
 interface AddFromAudibleProps {
@@ -23,6 +23,8 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, initially
   // Check again needs nothing from here and survives a reload.
   const [pending, setPending] = useState(initiallyPending)
   const [error, setError] = useState<string | null>(null)
+  // Where Hardcover put an import that didn't become this audiobook.
+  const [elsewhere, setElsewhere] = useState<AudibleImportResult | null>(null)
 
   const run = async (check: boolean) => {
     setBusy(true)
@@ -31,7 +33,11 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, initially
       const result = await importFromAudible(asin, hardcoverBookId, check)
       if (result.status === 'pending') {
         setPending(true)
+      } else if (result.status === 'elsewhere') {
+        setPending(false)
+        setElsewhere(result)
       } else {
+        setElsewhere(null)
         setPending(false)
         onAdded(result)
       }
@@ -57,6 +63,16 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, initially
         <Button kind="secondary" busy={busy} onClick={() => run(false)}>
           {label}
         </Button>
+      )}
+      {elsewhere !== null && (
+        <div role="alert" className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy flex flex-col gap-1">
+          <p>{elsewhere.message}</p>
+          {elsewhere.slug && (
+            <a className="underline" href={hardcoverBookUrl(elsewhere.slug)} target="_blank" rel="noreferrer">
+              Open the book it landed on ↗
+            </a>
+          )}
+        </div>
       )}
       {error !== null && (
         <p role="alert" className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">

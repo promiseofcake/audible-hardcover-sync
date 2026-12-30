@@ -90,7 +90,7 @@ func (f *fakeService) Sync(context.Context) (state.SyncReport, error) {
 }
 func (f *fakeService) Syncing() bool { return f.syncing }
 
-func (f *fakeService) Exclusive(fn func() error) error {
+func (f *fakeService) Exclusive(_ context.Context, fn func() error) error {
 	if f.syncing {
 		return app.ErrSyncRunning
 	}

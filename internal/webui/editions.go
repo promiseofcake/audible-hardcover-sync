@@ -26,6 +26,9 @@ type AudibleImporter interface {
 	SearchBooks(ctx context.Context, query string, perPage int) ([]hardcover.SearchResult, error)
 	ImportAudible(ctx context.Context, asin string, bookID *int64) (hardcover.AudibleImport, error)
 	CheckAudibleImport(ctx context.Context, asin string, bookID *int64) (hardcover.AudibleImport, error)
+	// FindAudibleEdition looks, read-only, for an audiobook edition of the
+	// ASIN, on bookID when set.
+	FindAudibleEdition(ctx context.Context, asin string, bookID *int64) (hardcover.AudibleImport, bool, error)
 }
 
 // catalogScopeMessage explains ErrInsufficientScope to the user.
@@ -106,13 +109,35 @@ type audibleImportRequest struct {
 }
 
 type audibleImportResponse struct {
-	Status          string `json:"status"` // "added" or "pending"
+	// "added", "pending", or "elsewhere" when Hardcover put the import
+	// somewhere other than an audiobook edition of the right book; then
+	// HardcoverBookID and Slug say where, when known, and Message says what
+	// happened.
+	Status          string `json:"status"`
+	Message         string `json:"message,omitempty"`
 	HardcoverBookID int64  `json:"hardcoverBookId,omitempty"`
 	EditionID       int64  `json:"editionId,omitempty"`
 	Slug            string `json:"slug,omitempty"`
 	// Linked is false when Hardcover reused an edition without linking the
 	// ASIN to it; the match is still saved.
 	Linked bool `json:"linked"`
+}
+
+// elsewhereResponse says that Hardcover put the import on another book or
+// a non-audio edition, where, and that nothing was matched. again is true
+// when this is a later press, which only looked.
+func elsewhereResponse(bookID *int64, slug string, again bool) audibleImportResponse {
+	out := audibleImportResponse{Status: "elsewhere", Slug: slug}
+	if bookID != nil {
+		out.HardcoverBookID = *bookID
+	}
+	switch {
+	case again:
+		out.Message = "Hardcover still has no audiobook edition for this ASIN. The earlier import landed on another book, so I didn't import it again. Fix it on hardcover.app, then press this again to check."
+	default:
+		out.Message = "Hardcover put this on another book instead of adding the audiobook, so nothing was matched. Check that book on hardcover.app: it may hold a wrong edition. Pressing this again only checks; it doesn't import again."
+	}
+	return out
 }
 
 // existingBook looks for exactly one Hardcover book with the same title
@@ -241,8 +266,8 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 	if s.svc != nil {
-		if err := s.svc.Exclusive(run); errors.Is(err, app.ErrSyncRunning) {
-			writeError(w, http.StatusConflict, errors.New("a sync is running: try again when it finishes"))
+		if err := s.svc.Exclusive(r.Context(), run); errors.Is(err, app.ErrSyncRunning) {
+			writeError(w, http.StatusConflict, errors.New("a sync has been running for a while: try again when it finishes"))
 			return
 		} else if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
@@ -321,16 +346,50 @@ func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (i
 	if err != nil {
 		return 0, fail(http.StatusServiceUnavailable, "%v", err)
 	}
+	conflict, err := s.store.ImportConflictFor(req.ASIN)
+	if err != nil {
+		return 0, fail(http.StatusInternalServerError, "%v", err)
+	}
 	var res hardcover.AudibleImport
-	if pending != nil {
+	switch {
+	case pending != nil:
 		// Never submit twice: a pending import is only checked.
 		res, err = imp.CheckAudibleImport(ctx, req.ASIN, target)
-	} else {
+	case conflict != nil:
+		// An earlier import landed somewhere else. Don't import again: look,
+		// read-only, for the audiobook in case it has been fixed since.
+		var where *int64
+		if matched {
+			where = target
+		}
+		var found bool
+		res, found, err = imp.FindAudibleEdition(ctx, req.ASIN, where)
+		if err != nil {
+			return 0, fail(http.StatusBadGateway, "couldn't check Hardcover for this audiobook: %v", err)
+		}
+		if !found {
+			return http.StatusOK, elsewhereResponse(conflict.BookID, conflict.Slug, true)
+		}
+	default:
 		res, err = imp.ImportAudible(ctx, req.ASIN, target)
 	}
+	var landed *hardcover.ImportConflict
 	switch {
 	case errors.Is(err, hardcover.ErrInsufficientScope):
 		return 0, fail(http.StatusForbidden, "%s", catalogScopeMessage)
+	case errors.As(err, &landed):
+		s.store.ClearPendingImport(req.ASIN)
+		rec := state.ImportConflict{ASIN: req.ASIN, Slug: landed.Slug, Reason: landed.Reason}
+		if landed.BookID != 0 {
+			rec.BookID = &landed.BookID
+		}
+		if landed.EditionID != 0 {
+			rec.EditionID = &landed.EditionID
+		}
+		if err := s.store.SetImportConflict(rec); err != nil {
+			return 0, fail(http.StatusInternalServerError, "%v", err)
+		}
+		return http.StatusOK, elsewhereResponse(rec.BookID, rec.Slug, false)
 	case errors.Is(err, hardcover.ErrImportConflict):
 		s.store.ClearPendingImport(req.ASIN)
 		return 0, fail(http.StatusConflict, "Hardcover added this somewhere else than expected, so nothing was matched. Check the book on hardcover.app. (%v)", err)

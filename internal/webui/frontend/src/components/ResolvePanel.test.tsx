@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import ResolvePanel from './ResolvePanel'
+import AddFromAudible from './AddFromAudible'
 import { searchPrefill } from '../match'
 import * as api from '../api'
 import type { UnmatchedBook } from '../types'
@@ -87,5 +88,27 @@ describe('ResolvePanel search errors', () => {
     await user.type(screen.getByRole('textbox'), ' ')
     expect(await screen.findByRole('button', { name: 'Add to Hardcover from Audible' })).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+})
+
+describe('AddFromAudible landed elsewhere', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('says where the import landed and links to it', async () => {
+    vi.spyOn(api, 'importFromAudible').mockResolvedValue({
+      status: 'elsewhere',
+      message: 'Hardcover put this on another book instead of adding the audiobook, so nothing was matched.',
+      hardcoverBookId: 55,
+      slug: 'i-am-cowboy',
+    })
+    const onAdded = vi.fn()
+    const user = userEvent.setup()
+    render(<AddFromAudible asin="B0106GNI6K" label="Add to Hardcover from Audible" onAdded={onAdded} />)
+    await user.click(screen.getByRole('button', { name: 'Add to Hardcover from Audible' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Hardcover put this on another book')
+    expect(screen.getByRole('link', { name: /Open the book it landed on/ })).toHaveAttribute('href', 'https://hardcover.app/books/i-am-cowboy')
+    expect(onAdded).not.toHaveBeenCalled()
   })
 })

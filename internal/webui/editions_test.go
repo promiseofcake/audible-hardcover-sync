@@ -22,6 +22,9 @@ type fakeImporter struct {
 	err     error
 	imports []*int64
 	checks  []*int64
+	// audible answers FindAudibleEdition; looks records its calls.
+	audible *hardcover.AudibleImport
+	looks   int
 	// block, when set, holds ImportAudible until it is closed; started
 	// is closed when ImportAudible begins.
 	block, started chan struct{}
@@ -43,6 +46,16 @@ func (f *fakeImporter) ImportAudible(ctx context.Context, asin string, bookID *i
 func (f *fakeImporter) CheckAudibleImport(ctx context.Context, asin string, bookID *int64) (hardcover.AudibleImport, error) {
 	f.checks = append(f.checks, bookID)
 	return f.res, f.err
+}
+
+func (f *fakeImporter) FindAudibleEdition(ctx context.Context, asin string, bookID *int64) (hardcover.AudibleImport, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.looks++
+	if f.audible == nil {
+		return hardcover.AudibleImport{}, false, nil
+	}
+	return *f.audible, true, nil
 }
 
 func postImport(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
@@ -434,5 +447,46 @@ func TestAudibleImport_StrictJSON(t *testing.T) {
 	}
 	if len(imp.imports) != 1 {
 		t.Errorf("imports = %d, want only the valid request", len(imp.imports))
+	}
+}
+
+func TestAudibleImport_LandedElsewhereIsRecordedAndNotRepeated(t *testing.T) {
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B0106GNI6K", Title: "Nazi Hunter: Atlantis", Author: "Jeremy Robinson", Unmatched: true})
+	imp := &fakeImporter{err: &hardcover.ImportConflict{Reason: "edition 30497449 isn't an audiobook", BookID: 55, EditionID: 30497449, Slug: "i-am-cowboy"}}
+	srv := New(store, imp)
+
+	rec := postImport(t, srv, `{"asin":"B0106GNI6K"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	got := decodeJSON[audibleImportResponse](t, rec)
+	if got.Status != "elsewhere" || got.HardcoverBookID != 55 || got.Slug != "i-am-cowboy" || got.Message == "" {
+		t.Errorf("response = %+v, want where it landed", got)
+	}
+	bs, _ := store.Get("B0106GNI6K")
+	if !bs.Unmatched {
+		t.Errorf("state = %+v, want still unmatched", bs)
+	}
+
+	// A second press only looks; it doesn't import again.
+	rec = postImport(t, srv, `{"asin":"B0106GNI6K"}`)
+	got = decodeJSON[audibleImportResponse](t, rec)
+	if rec.Code != http.StatusOK || got.Status != "elsewhere" || got.Slug != "i-am-cowboy" {
+		t.Errorf("second press = %d %+v", rec.Code, got)
+	}
+	if len(imp.imports) != 1 || imp.looks != 1 {
+		t.Errorf("imports = %d, looks = %d; want 1 import and 1 read-only look", len(imp.imports), imp.looks)
+	}
+
+	// Once Hardcover has the audiobook, the next press matches it.
+	imp.audible = &hardcover.AudibleImport{Status: "loaded", BookID: 77, EditionID: 88, Slug: "nazi-hunter-atlantis", Linked: true}
+	rec = postImport(t, srv, `{"asin":"B0106GNI6K"}`)
+	got = decodeJSON[audibleImportResponse](t, rec)
+	if got.Status != "added" || got.HardcoverBookID != 77 || len(imp.imports) != 1 {
+		t.Errorf("after the fix = %+v, imports %d", got, len(imp.imports))
+	}
+	if c, _ := store.ImportConflictFor("B0106GNI6K"); c != nil {
+		t.Errorf("conflict = %+v, want cleared once matched", c)
 	}
 }

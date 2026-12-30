@@ -249,12 +249,15 @@ func userData(acts []state.SyncAction, d *hardcover.UserBookDetails) []string {
 
 // Remove undoes the sync's logged Hardcover writes for asin, newest first,
 // then forgets them and the book's sync state and marks it Not wanted so
-// the next sync leaves it alone. Rows already gone on Hardcover count as removed. A Hardcover
+// the next sync leaves it alone. When a sync is running, it waits for it
+// to finish first. Rows already gone on Hardcover count as removed. A Hardcover
 // error stops the walk and keeps the log and decision, so Remove can be
 // retried.
 func (a *App) Remove(ctx context.Context, asin string) error {
-	if !a.running.TryLock() {
-		return ErrSyncRunning
+	// A running sync may write this book's entry, so wait for it to end
+	// rather than racing it or refusing.
+	if err := a.waitForSync(ctx); err != nil {
+		return err
 	}
 	defer a.running.Unlock()
 
