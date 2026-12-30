@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -86,7 +87,14 @@ func New(token string) *Client {
 	// Every response, a retried 429 included, updates the pacing, so the
 	// requests after a retry wait for the bucket Hardcover reports.
 	retryClient.ResponseLogHook = func(_ retryablehttp.Logger, resp *http.Response) {
-		lim.observe(resp.Header, time.Now())
+		if !retriedStatus(resp.StatusCode) {
+			return // doCost observes final responses
+		}
+		var seq int64
+		if resp.Request != nil {
+			seq, _ = strconv.ParseInt(resp.Request.Header.Get(paceSeqHeader), 10, 64)
+		}
+		lim.observeSeq(resp.Header, time.Now(), seq)
 		if resp.StatusCode == http.StatusTooManyRequests {
 			slog.Warn("hardcover rate limit hit; backing off", "retry_after", resp.Header.Get("Retry-After"))
 		}
@@ -161,26 +169,45 @@ func (c *Client) pace(ctx context.Context) error {
 // paceCost is pace for a request that costs cost requests: Hardcover
 // charges one per top-level field.
 func (c *Client) paceCost(ctx context.Context, cost int) error {
+	seq, err := c.reserveCost(ctx, cost)
+	c.limiter.done(seq)
+	return err
+}
+
+// reserveCost waits for and claims a slot for a request costing cost, and
+// returns its sequence number; call limiter.done(seq) once it's answered.
+func (c *Client) reserveCost(ctx context.Context, cost int) (int64, error) {
 	var gap time.Duration
 	if isBackground(ctx) {
 		gap = backgroundGap
 	}
 	for {
 		if err := c.limiter.dailyErr(time.Now()); err != nil {
-			return err
+			return 0, err
 		}
-		wait := c.limiter.reserve(time.Now(), cost, gap)
+		wait, seq := c.limiter.reserve(time.Now(), cost, gap)
 		if wait <= 0 {
-			return nil
+			return seq, nil
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return 0, ctx.Err()
 		case <-timer.C:
 		}
 	}
+}
+
+// paceSeqHeader carries a request's reservation number to the response
+// hook, which observes retried responses.
+const paceSeqHeader = "X-Pace-Seq"
+
+// retriedStatus reports a response retryPolicy may retry, which the
+// response hook observes; doCost observes every other final response, so
+// each response is observed once.
+func retriedStatus(code int) bool {
+	return code == http.StatusTooManyRequests || (code >= 500 && code != http.StatusNotImplemented)
 }
 
 // backgroundGap is the least time between background requests (a
@@ -209,9 +236,11 @@ func (c *Client) do(ctx context.Context, query string, variables map[string]any,
 // doCost is do for a query with cost top-level fields, each of which
 // Hardcover counts as one request against the rate limit.
 func (c *Client) doCost(ctx context.Context, cost int, query string, variables map[string]any, out any) error {
-	if err := c.paceCost(ctx, cost); err != nil {
+	seq, err := c.reserveCost(ctx, cost)
+	if err != nil {
 		return fmt.Errorf("wait for rate limit: %w", err)
 	}
+	defer c.limiter.done(seq)
 
 	body, err := json.Marshal(gqlRequest{Query: query, Variables: variables})
 	if err != nil {
@@ -224,6 +253,7 @@ func (c *Client) doCost(ctx context.Context, cost int, query string, variables m
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("authorization", c.token)
+	req.Header.Set(paceSeqHeader, strconv.FormatInt(seq, 10))
 	req.Header.Set("user-agent", "audible-hardcover-sync (github.com/kbuechl/audible-hardcover-sync)")
 	// Mark mutations so retryPolicy can avoid retrying non-idempotent
 	// operations on 429/5xx (the server may have already committed the
@@ -239,7 +269,9 @@ func (c *Client) doCost(ctx context.Context, cost int, query string, variables m
 		return fmt.Errorf("graphql request: %w", err)
 	}
 	defer resp.Body.Close()
-	c.limiter.observe(resp.Header, time.Now())
+	if !retriedStatus(resp.StatusCode) {
+		c.limiter.observeSeq(resp.Header, time.Now(), seq)
+	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {

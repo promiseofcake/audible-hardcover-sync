@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -180,14 +181,14 @@ func TestLimiter_RefillIsCappedAtBurst(t *testing.T) {
 func TestLimiter_ReserveSpacesBackgroundRequests(t *testing.T) {
 	l := newLimiter(0)
 	now := time.Now()
-	if w := l.reserve(now, 1, time.Second); w != 0 {
+	if w, _ := l.reserve(now, 1, time.Second); w != 0 {
 		t.Fatalf("first reserve waited %v", w)
 	}
-	if w := l.reserve(now.Add(400*time.Millisecond), 2, time.Second); w != 1600*time.Millisecond {
+	if w, _ := l.reserve(now.Add(400*time.Millisecond), 2, time.Second); w != 1600*time.Millisecond {
 		t.Errorf("cost-2 reserve 400ms later = %v, want 1.6s", w)
 	}
 	// Foreground requests (no gap) aren't held back.
-	if w := l.reserve(now.Add(400*time.Millisecond), 1, 0); w != 0 {
+	if w, _ := l.reserve(now.Add(400*time.Millisecond), 1, 0); w != 0 {
 		t.Errorf("foreground reserve = %v, want 0", w)
 	}
 }
@@ -198,10 +199,10 @@ func TestLimiter_ReserveCountsRequestsAgainstTheBucket(t *testing.T) {
 	l := newLimiter(time.Second)
 	now := time.Now()
 	l.observe(headers(`"Free (JWT)";r=1;t=0`, `"Free (JWT)";q=60;w=60;burst=5`), now)
-	if w := l.reserve(now, 1, 0); w != 0 {
+	if w, _ := l.reserve(now, 1, 0); w != 0 {
 		t.Fatalf("first reserve = %v", w)
 	}
-	if w := l.reserve(now, 1, 0); w <= 0 {
+	if w, _ := l.reserve(now, 1, 0); w <= 0 {
 		t.Errorf("second reserve with the bucket spent = %v, want a wait", w)
 	}
 }
@@ -221,5 +222,55 @@ func TestClient_BackgroundContextIsPaced(t *testing.T) {
 	}
 	if d := time.Since(start); d < 110*time.Millisecond {
 		t.Errorf("3 background requests took %v, want about 120ms", d)
+	}
+}
+
+func TestLimiter_StaleResponseIsIgnored(t *testing.T) {
+	// Request 2's answer arrives first and reports 1 left (less request 1,
+	// still in flight: 0); request 1's older answer, reporting 4, must not
+	// raise it again.
+	l := newLimiter(time.Second)
+	now := time.Now()
+	policy := `"Free (JWT)";q=60;w=60;burst=5`
+	_, s1 := l.reserve(now, 1, 0)
+	_, s2 := l.reserve(now, 1, 0)
+	l.observeSeq(headers(`"Free (JWT)";r=1;t=0`, policy), now, s2)
+	l.done(s2)
+	l.observeSeq(headers(`"Free (JWT)";r=4;t=0`, policy), now, s1)
+	l.done(s1)
+	if l.remaining != 0 {
+		t.Errorf("remaining = %d, want 0 from the newer answer", l.remaining)
+	}
+}
+
+func TestLimiter_InFlightRequestsComeOffTheReportedCount(t *testing.T) {
+	// Two requests out; the first answer says 3 left, but the second
+	// request is still on its way, so 2 are really left.
+	l := newLimiter(time.Second)
+	now := time.Now()
+	_, s1 := l.reserve(now, 1, 0)
+	_, _ = l.reserve(now, 1, 0)
+	l.observeSeq(headers(`"Free (JWT)";r=3;t=0`, `"Free (JWT)";q=60;w=60;burst=5`), now, s1)
+	if l.remaining != 2 {
+		t.Errorf("remaining = %d, want 2", l.remaining)
+	}
+}
+
+func TestClient_FinalResponseIsObservedOnce(t *testing.T) {
+	// The response hook only observes retried responses, so a final 200
+	// isn't counted twice.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("RateLimit-Policy", `"Free (JWT)";q=60;w=60;burst=5`)
+		w.Header().Set("RateLimit", `"Free (JWT)";r=3;t=0`)
+		w.Write([]byte(`{"data":{}}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := New("t")
+	c.endpoint = srv.URL
+	if err := c.do(context.Background(), "query Q { x }", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c.limiter.remaining != 3 || c.limiter.lastObserved != 1 {
+		t.Errorf("remaining = %d, lastObserved = %d; want 3 and 1", c.limiter.remaining, c.limiter.lastObserved)
 	}
 }
