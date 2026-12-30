@@ -73,11 +73,21 @@ func New(token string) *Client {
 	retryClient.CheckRetry = retryPolicy
 	retryClient.Backoff = retryablehttp.DefaultBackoff // exponential, respects Retry-After on 429
 
+	lim := newLimiter(fallbackRequestGap)
+	// Every response, a retried 429 included, updates the pacing, so the
+	// requests after a retry wait for the bucket Hardcover reports.
+	retryClient.ResponseLogHook = func(_ retryablehttp.Logger, resp *http.Response) {
+		lim.observe(resp.Header, time.Now())
+		if resp.StatusCode == http.StatusTooManyRequests {
+			slog.Warn("hardcover rate limit hit; backing off", "retry_after", resp.Header.Get("Retry-After"))
+		}
+	}
+
 	return &Client{
 		token:      bearer(token),
 		endpoint:   defaultEndpoint,
 		httpClient: retryClient.StandardClient(),
-		limiter:    newLimiter(fallbackRequestGap),
+		limiter:    lim,
 	}
 }
 
@@ -136,10 +146,16 @@ type gqlResponse struct {
 // pace blocks until the limiter allows the next request, or until ctx is
 // done. It fails fast with ErrDailyQuotaExhausted instead of waiting hours.
 func (c *Client) pace(ctx context.Context) error {
+	return c.paceCost(ctx, 1)
+}
+
+// paceCost is pace for a request that costs cost requests: Hardcover
+// charges one per top-level field.
+func (c *Client) paceCost(ctx context.Context, cost int) error {
 	if err := c.limiter.dailyErr(time.Now()); err != nil {
 		return err
 	}
-	if wait := c.limiter.wait(time.Now()); wait > 0 {
+	if wait := c.limiter.waitFor(time.Now(), cost); wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
@@ -152,7 +168,13 @@ func (c *Client) pace(ctx context.Context) error {
 }
 
 func (c *Client) do(ctx context.Context, query string, variables map[string]any, out any) error {
-	if err := c.pace(ctx); err != nil {
+	return c.doCost(ctx, 1, query, variables, out)
+}
+
+// doCost is do for a query with cost top-level fields, each of which
+// Hardcover counts as one request against the rate limit.
+func (c *Client) doCost(ctx context.Context, cost int, query string, variables map[string]any, out any) error {
+	if err := c.paceCost(ctx, cost); err != nil {
 		return fmt.Errorf("wait for rate limit: %w", err)
 	}
 
@@ -379,7 +401,11 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 	query := `query FindByISBNOrASIN(` + strings.Join(params, ", ") + `) {
 		editions(where: {_or: [` + strings.Join(filters, ", ") + `]}, limit: 10) { ` + matchedEditionFields + ` }` + mappings + `
 	}`
-	if err := c.do(ctx, query, vars, &out); err != nil {
+	cost := 1
+	if mappings != "" {
+		cost = 2 // editions and book_mappings
+	}
+	if err := c.doCost(ctx, cost, query, vars, &out); err != nil {
 		return BookMatch{}, false, err
 	}
 

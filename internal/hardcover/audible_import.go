@@ -161,7 +161,7 @@ func (c *Client) CheckAudibleImport(ctx context.Context, asin string, bookID *in
 		"platform":   AudiblePlatformID,
 		"externalID": externalID,
 	}
-	if err := c.do(ctx, query, vars, &out); err != nil {
+	if err := c.doCost(ctx, 2, query, vars, &out); err != nil {
 		return AudibleImport{}, fmt.Errorf("check audible import %s: %w", asin, err)
 	}
 	for _, st := range out.Statuses {
@@ -212,7 +212,7 @@ func (c *Client) verifyImportedEdition(ctx context.Context, asin, status string,
 		book_mappings(where: {platform_id: {_eq: $platform}, external_id: {_eq: $externalID}}, limit: 2) { edition_id }
 	}`
 	vars := map[string]any{"id": editionID, "platform": AudiblePlatformID, "externalID": AudibleExternalID(asin)}
-	if err := c.do(ctx, query, vars, &out); err != nil {
+	if err := c.doCost(ctx, 2, query, vars, &out); err != nil {
 		return AudibleImport{}, fmt.Errorf("verify imported edition %d: %w", editionID, err)
 	}
 	if len(out.Editions) == 0 {

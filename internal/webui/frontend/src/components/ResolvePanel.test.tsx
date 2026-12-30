@@ -31,7 +31,7 @@ describe('ResolvePanel', () => {
     const user = userEvent.setup()
     render(<ResolvePanel book={book} onConfirm={() => {}} onImported={onImported} />)
 
-    await user.click(screen.getByRole('button', { name: 'Add to Hardcover from Audible' }))
+    await user.click(await screen.findByRole('button', { name: 'Add to Hardcover from Audible' }))
     expect(imp).toHaveBeenCalledWith('B08GB58KD5', undefined, false)
     expect(onImported).toHaveBeenCalledWith(expect.objectContaining({ hardcoverBookId: 10 }))
   })
@@ -51,7 +51,7 @@ describe('AddFromAudible check again', () => {
     const user = userEvent.setup()
     render(<ResolvePanel book={book} onConfirm={() => {}} onImported={() => {}} />)
 
-    await user.click(screen.getByRole('button', { name: 'Add to Hardcover from Audible' }))
+    await user.click(await screen.findByRole('button', { name: 'Add to Hardcover from Audible' }))
     await user.click(await screen.findByRole('button', { name: 'Check again' }))
     expect(imp).toHaveBeenNthCalledWith(2, 'B08GB58KD5', undefined, true)
   })
@@ -61,5 +61,31 @@ describe('AddFromAudible check again', () => {
     render(<ResolvePanel book={{ ...book, importPending: true }} onConfirm={() => {}} onImported={() => {}} />)
     expect(screen.getByRole('button', { name: 'Check again' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Add to Hardcover from Audible' })).not.toBeInTheDocument()
+  })
+})
+
+describe('ResolvePanel search errors', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('shows the error and hides Add while the search fails', async () => {
+    vi.spyOn(api, 'searchHardcover').mockRejectedValue(new Error('502 Bad Gateway: hardcover search unavailable'))
+    render(<ResolvePanel book={book} onConfirm={() => {}} onImported={() => {}} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't search Hardcover")
+    expect(screen.queryByText(/No matches yet/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Add to Hardcover from Audible' })).not.toBeInTheDocument()
+  })
+
+  it('offers Add again once a search works', async () => {
+    vi.spyOn(api, 'searchHardcover')
+      .mockRejectedValueOnce(new Error('down'))
+      .mockResolvedValue([])
+    const user = userEvent.setup()
+    render(<ResolvePanel book={book} onConfirm={() => {}} onImported={() => {}} />)
+    await screen.findByRole('alert')
+    await user.type(screen.getByRole('textbox'), ' ')
+    expect(await screen.findByRole('button', { name: 'Add to Hardcover from Audible' })).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })

@@ -1052,3 +1052,30 @@ func TestClient_FindBookByISBN_ConflictingLinksMatchNothing(t *testing.T) {
 		t.Errorf("FindBookByISBN() = %+v, %v, %v; want no exact match when links disagree", m, found, err)
 	}
 }
+
+func TestClient_FindBookByISBN_PacesForItsTwoFields(t *testing.T) {
+	// One request left in the bucket: the two-field ASIN lookup waits for
+	// a refill instead of drawing a 429.
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("RateLimit-Policy", `"Free (JWT)";q=600;w=60;burst=5`)
+		w.Header().Set("RateLimit", `"Free (JWT)";r=1;t=0`)
+		w.Write([]byte(`{"data":{"editions":[],"book_mappings":[]}}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := New("test-token")
+	c.endpoint = srv.URL
+	c.httpClient = srv.Client()
+	c.limiter = newLimiter(0)
+
+	c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
+	start := time.Now()
+	c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
+	if waited := time.Since(start); waited < 80*time.Millisecond {
+		t.Errorf("second lookup waited %v, want about one refill (100ms)", waited)
+	}
+	if calls != 2 {
+		t.Errorf("calls = %d", calls)
+	}
+}

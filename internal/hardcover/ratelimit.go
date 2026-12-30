@@ -101,6 +101,12 @@ type limiter struct {
 	dailyResetAt   time.Time // non-zero while the daily quota is exhausted
 	tier           string
 	refillInterval time.Duration // window/quota of the tier policy
+	burst          int           // bucket size of the tier policy, 0 when unknown
+
+	// remaining is the tier bucket's count at observedAt, when known.
+	haveRemaining bool
+	remaining     int
+	observedAt    time.Time
 }
 
 func newLimiter(fallbackGap time.Duration) *limiter {
@@ -115,6 +121,9 @@ func (l *limiter) observe(h http.Header, now time.Time) {
 		}
 		if p.Quota > 0 && p.Window > 0 {
 			l.refillInterval = p.Window / time.Duration(p.Quota)
+		}
+		if p.Burst > 0 {
+			l.burst = p.Burst
 		}
 		if p.Name != l.tier {
 			slog.Info("hardcover rate limit tier", "tier", p.Name, "per_window", p.Quota, "window", p.Window, "burst", p.Burst)
@@ -138,6 +147,7 @@ func (l *limiter) observe(h http.Header, now time.Time) {
 			}
 			continue
 		}
+		l.haveRemaining, l.remaining, l.observedAt = true, e.Remaining, now
 		if e.Remaining > 0 {
 			continue
 		}
@@ -159,7 +169,29 @@ func (l *limiter) fallbackGapIfNoPolicy() time.Duration {
 
 // wait returns how long to sleep at now before the next request.
 func (l *limiter) wait(now time.Time) time.Duration {
-	return max(l.nextAllowed.Sub(now), 0)
+	return l.waitFor(now, 1)
+}
+
+// waitFor returns how long to sleep at now before a request that costs
+// cost requests. Beyond waiting out an empty bucket, it waits until the
+// bucket, refilling one request per refill interval since it was last
+// reported, holds enough for the whole request: a query with two
+// top-level fields sent with one request left gets a 429.
+func (l *limiter) waitFor(now time.Time, cost int) time.Duration {
+	w := max(l.nextAllowed.Sub(now), 0)
+	if !l.haveRemaining || l.refillInterval <= 0 || cost < 1 {
+		return w
+	}
+	refilled := int(now.Sub(l.observedAt) / l.refillInterval)
+	avail := l.remaining + max(refilled, 0)
+	if l.burst > 0 {
+		avail = min(avail, l.burst)
+	}
+	if avail >= cost {
+		return w
+	}
+	ready := l.observedAt.Add(time.Duration(cost-l.remaining) * l.refillInterval)
+	return max(w, ready.Sub(now))
 }
 
 // dailyErr returns ErrDailyQuotaExhausted while the daily quota is used up.

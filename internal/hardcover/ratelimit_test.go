@@ -149,3 +149,30 @@ func TestClient_DailyExhaustedStopsBeforeRequest(t *testing.T) {
 		t.Fatalf("server called %d times, want 0", calls)
 	}
 }
+
+func TestLimiter_WaitsForEnoughBucketForTheRequestCost(t *testing.T) {
+	l := newLimiter(time.Second)
+	now := time.Now()
+	l.observe(headers(`"Free (JWT)";r=1;t=0, "daily";r=4000;t=600`, `"Free (JWT)";q=60;w=60;burst=5`), now)
+	if w := l.waitFor(now, 1); w != 0 {
+		t.Errorf("cost 1 with 1 left: wait %v, want 0", w)
+	}
+	if w := l.waitFor(now, 2); w != time.Second {
+		t.Errorf("cost 2 with 1 left: wait %v, want 1s for one refill", w)
+	}
+	// A second later the refill covers it.
+	if w := l.waitFor(now.Add(time.Second), 2); w != 0 {
+		t.Errorf("cost 2 a second later: wait %v, want 0", w)
+	}
+}
+
+func TestLimiter_RefillIsCappedAtBurst(t *testing.T) {
+	l := newLimiter(time.Second)
+	now := time.Now()
+	l.observe(headers(`"Free (JWT)";r=0;t=0`, `"Free (JWT)";q=60;w=60;burst=5`), now)
+	// Long after, the bucket holds at most 5.
+	later := now.Add(time.Hour)
+	if w := l.waitFor(later, 5); w != 0 {
+		t.Errorf("cost 5 after an hour: wait %v, want 0", w)
+	}
+}

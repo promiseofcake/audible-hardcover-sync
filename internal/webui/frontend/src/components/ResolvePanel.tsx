@@ -15,7 +15,7 @@ interface ResolvePanelProps {
 }
 
 export default function ResolvePanel({ book, onConfirm, confirming = false, onImported }: ResolvePanelProps) {
-  const { query, setQuery, results, loading } = useDebouncedSearch(book.asin, searchPrefill(book))
+  const { query, setQuery, results, loading, error } = useDebouncedSearch(book.asin, searchPrefill(book))
   const { ranked, bestFound } = useMemo(() => rankResults(results, book.title, book.author), [results, book.title, book.author])
 
   return (
@@ -48,7 +48,12 @@ export default function ResolvePanel({ book, onConfirm, confirming = false, onIm
           <ResultSkeleton />
         </div>
       )}
-      {!loading && results.length === 0 && (
+      {!loading && error !== null && (
+        <p role="alert" className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">
+          Couldn't search Hardcover, so it's unknown whether this book is there. Try again in a minute. ({error})
+        </p>
+      )}
+      {!loading && error === null && results.length === 0 && (
         <p className="text-sm text-muted">No matches yet — try adjusting the search.</p>
       )}
       <div className="flex flex-col gap-2">
@@ -57,7 +62,10 @@ export default function ResolvePanel({ book, onConfirm, confirming = false, onIm
         ))}
       </div>
 
-      {onImported && (
+      {/* Adding is offered only once a search worked, so an outage or a
+          bad token can't make a book on Hardcover look missing. A pending
+          import still shows, so it can be checked. */}
+      {onImported && (book.importPending || (!loading && error === null)) && (
         <div className="mt-6 pt-4 border-t border-line">
           <p className="text-sm text-muted mb-3">
             Not on Hardcover? Hardcover can add it from Audible, with the narrator, length and cover. If Hardcover has
