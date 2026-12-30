@@ -253,3 +253,24 @@ func TestImportAudible_ConflictSaysWhereItLanded(t *testing.T) {
 		t.Errorf("conflict = %+v", conflict)
 	}
 }
+
+func TestImportAudible_BookLevelLinkDoesNotEstablishSuccess(t *testing.T) {
+	// The import answers with an ebook edition; Hardcover links the ASIN
+	// only to the book, whose default audiobook is another recording.
+	// That's no evidence of this audiobook, so it stays a conflict.
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		switch {
+		case strings.Contains(query, "upsert_book"):
+			return map[string]any{"upsert_book": map[string]any{"status": "loaded", "edition_id": 7}}, nil
+		case strings.Contains(query, "VerifyImportedEdition"):
+			return map[string]any{"editions": []map[string]any{{"id": 7, "book_id": 10, "reading_format_id": 4}}}, nil
+		}
+		return map[string]any{
+			"editions":      []map[string]any{},
+			"book_mappings": []map[string]any{{"book_id": 10, "book": map[string]any{"slug": "x", "default_audio_edition_id": 777}}},
+		}, nil
+	})
+	if _, err := c.ImportAudible(context.Background(), "B0106GNI6K", nil); !errors.Is(err, ErrImportConflict) {
+		t.Fatalf("ImportAudible() error = %v, want ErrImportConflict", err)
+	}
+}

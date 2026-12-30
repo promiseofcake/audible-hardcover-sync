@@ -67,18 +67,38 @@ func titleSimilarity(a, b string) float64 {
 	}
 	best := strutil.Similarity(na, nb, jaroWinkler)
 	if ma, mb, ok := subtitleOnOneSide(na, nb); ok {
-		s := strutil.Similarity(ma, mb, jaroWinkler)
-		if !genericSubtitle(oneSidedSubtitle(na, nb)) {
-			// "Dune" against "Dune: The Graphic Novel" or "Foundation:
-			// The Complete Trilogy" is often another book, so a match on
-			// the main title alone stays below Strict.
-			s *= oneSidedSubtitleWeight
-		}
-		if s > best {
+		if s := strutil.Similarity(ma, mb, jaroWinkler); s > best {
 			best = s
+		}
+		// "Dune" against "Dune: The Graphic Novel" or "Foundation: The
+		// Complete Trilogy" is often another book. The weight applies to
+		// the final score, not only the main-title comparison: a long
+		// shared prefix alone scores over 0.9 against the full title.
+		switch sub := oneSidedSubtitle(na, nb); {
+		case adaptationSubtitle(sub):
+			best *= adaptationWeight
+		case !genericSubtitle(sub):
+			best *= oneSidedSubtitleWeight
 		}
 	}
 	return best
+}
+
+// adaptationWeight scales a match against a title whose one-sided
+// subtitle names an adaptation: a graphic novel or a screenplay is another
+// work by the same author, so it ranks well below the book itself.
+const adaptationWeight = 0.6
+
+// adaptationWords mark a subtitle as naming an adaptation.
+var adaptationWords = []string{"graphic novel", "manga", "comic", "screenplay", "movie tie", "film tie", "picture book", "coloring book", "colouring book"}
+
+func adaptationSubtitle(subtitle string) bool {
+	for _, w := range adaptationWords {
+		if strings.Contains(subtitle, w) {
+			return true
+		}
+	}
+	return false
 }
 
 // oneSidedSubtitleWeight scales a main-title match when the other title's

@@ -296,12 +296,15 @@ func validASIN(asin string) bool {
 	return true
 }
 
-// FindAudibleEdition looks, read-only, for an audiobook edition of the
-// Audible asin on Hardcover, by its ASIN or its Audible link, on bookID
-// when it is set. ok is false when there is none.
+// FindAudibleEdition looks, read-only, for the audiobook edition of the
+// Audible asin on Hardcover, on bookID when it is set. Only edition-level
+// evidence counts: an audiobook edition whose asin is the ASIN, or an
+// Audible link to that edition. A link to the book alone would give the
+// book's default audiobook, which may be another recording. ok is false
+// when there is none.
 func (c *Client) FindAudibleEdition(ctx context.Context, asin string, bookID *int64) (AudibleImport, bool, error) {
 	m, found, err := c.FindBookByISBN(ctx, "", asin)
-	if err != nil || !found || !m.Audiobook || m.EditionID == nil {
+	if err != nil || !found || !m.Audiobook || !m.ASINLinked || m.EditionID == nil {
 		return AudibleImport{}, false, err
 	}
 	if bookID != nil && m.BookID != *bookID {

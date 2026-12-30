@@ -237,3 +237,24 @@ func TestBestMatch_MeaningfulOneSidedSubtitleStaysBelowStrict(t *testing.T) {
 		t.Errorf("Educated score = %v, want a match", score)
 	}
 }
+
+func TestBestMatch_AdaptationsStayBelowStrict(t *testing.T) {
+	tests := []struct{ source, author, candidate string }{
+		{"The Fellowship of the Ring", "J.R.R. Tolkien", "The Fellowship of the Ring: The Graphic Novel"},
+		{"Harry Potter and the Philosopher's Stone", "J.K. Rowling", "Harry Potter and the Philosopher's Stone: The Graphic Novel"},
+		{"Dune", "Frank Herbert", "Dune: The Graphic Novel"},
+	}
+	for _, tt := range tests {
+		_, score, _ := BestMatch(tt.source, tt.author, []CandidateInfo{{Title: tt.candidate, Author: tt.author}})
+		if score >= 0.95 {
+			t.Errorf("%q vs %q = %.3f, want below Strict (0.95)", tt.source, tt.candidate, score)
+		}
+	}
+}
+
+func TestBestMatch_GenericSubtitleStillMatches(t *testing.T) {
+	_, score, _ := BestMatch("Circe", "Madeline Miller", []CandidateInfo{{Title: "Circe: A Novel", Author: "Madeline Miller"}})
+	if score < 0.95 {
+		t.Errorf("Circe vs Circe: A Novel = %.3f, want Strict", score)
+	}
+}

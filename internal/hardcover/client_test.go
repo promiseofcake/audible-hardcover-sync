@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	gosync "sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ func newTestServer(t *testing.T, handler func(query string, vars map[string]any)
 			t.Fatalf("decode request body: %v", err)
 		}
 		data, err := handler(req.Query, req.Variables)
+		data = splitIdentifierEditions(req.Query, data)
 		if err != nil {
 			json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": err.Error()}}})
 			return
@@ -1078,4 +1080,96 @@ func TestClient_FindBookByISBN_PacesForItsTwoFields(t *testing.T) {
 	if calls != 2 {
 		t.Errorf("calls = %d", calls)
 	}
+}
+
+// splitIdentifierEditions lets a test answer the identifier lookup with
+// one "editions" list: it serves that list as both the ASIN and the ISBN
+// field the query asks for. Duplicates on one book rank the same.
+func splitIdentifierEditions(query string, data any) any {
+	m, ok := data.(map[string]any)
+	if !ok || !strings.Contains(query, "FindByISBNOrASIN") {
+		return data
+	}
+	eds, ok := m["editions"]
+	if !ok {
+		return data
+	}
+	out := map[string]any{}
+	for k, v := range m {
+		if k != "editions" {
+			out[k] = v
+		}
+	}
+	if strings.Contains(query, "by_asin:") {
+		out["by_asin"] = eds
+	}
+	if strings.Contains(query, "by_isbn:") {
+		out["by_isbn"] = eds
+	}
+	return out
+}
+
+func TestClient_FindBookByISBN_ASINEditionIsntCrowdedOutByISBNEditions(t *testing.T) {
+	// The ASIN and ISBN editions come back in separate fields, so ten ISBN
+	// editions can't push the exact ASIN audiobook past a shared limit.
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		gotQuery = req.Query
+		isbnEds := []map[string]any{}
+		for i := 0; i < 10; i++ {
+			isbnEds = append(isbnEds, map[string]any{"id": 100 + i, "book_id": 50, "reading_format_id": 1})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"by_isbn":       isbnEds,
+			"by_asin":       []map[string]any{{"id": 9, "book_id": 50, "asin": "B08GB58KD5", "reading_format_id": 2}},
+			"book_mappings": []map[string]any{},
+		}})
+	}))
+	t.Cleanup(srv.Close)
+	c := New("t")
+	c.endpoint, c.httpClient, c.limiter = srv.URL, srv.Client(), newLimiter(0)
+	m, ok, err := c.FindBookByISBN(context.Background(), "9780000000001", "B08GB58KD5")
+	if err != nil || !ok || m.EditionID == nil || *m.EditionID != 9 || !m.ASINLinked {
+		t.Fatalf("FindBookByISBN() = %+v, %v, %v; want the ASIN audiobook 9", m, ok, err)
+	}
+	if !strings.Contains(gotQuery, "by_asin:") || !strings.Contains(gotQuery, "by_isbn:") {
+		t.Errorf("query = %s, want separate ASIN and ISBN fields", gotQuery)
+	}
+}
+
+func TestClient_FindBookByISBN_EqualEditionsPickTheLowestID(t *testing.T) {
+	for _, order := range [][]int{{31, 12}, {12, 31}} {
+		_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+			eds := []map[string]any{}
+			for _, id := range order {
+				eds = append(eds, map[string]any{"id": id, "book_id": 5, "asin": "B08GB58KD5", "reading_format_id": 2})
+			}
+			return map[string]any{"editions": eds, "book_mappings": []map[string]any{}}, nil
+		})
+		m, ok, _ := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
+		if !ok || m.EditionID == nil || *m.EditionID != 12 {
+			t.Errorf("order %v: edition = %v, want 12", order, m.EditionID)
+		}
+	}
+}
+
+func TestClient_UserIDCachedIsSafeConcurrently(t *testing.T) {
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		return map[string]any{"me": []map[string]any{{"id": 42, "username": "reader"}}}, nil
+	})
+	var wg gosync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if id, err := c.userIDCached(context.Background()); err != nil || id != 42 {
+				t.Errorf("userIDCached() = %d, %v", id, err)
+			}
+		}()
+	}
+	wg.Wait()
 }

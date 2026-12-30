@@ -5,6 +5,7 @@ package hardcover
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-retryablehttp"
@@ -53,7 +55,8 @@ type Client struct {
 
 	limiter *limiter
 
-	userID int64 // resolved lazily via Me(), cached for UpsertUserBook
+	userMu sync.Mutex // guards userID: the sync and the web UI share the client
+	userID int64      // resolved lazily via Me(), cached for UpsertUserBook
 }
 
 // bearer returns token as an Authorization value. Hardcover's scoped tokens
@@ -301,6 +304,8 @@ func (c *Client) Me(ctx context.Context) (userID int64, username string, err err
 }
 
 func (c *Client) userIDCached(ctx context.Context) (int64, error) {
+	c.userMu.Lock()
+	defer c.userMu.Unlock()
 	if c.userID != 0 {
 		return c.userID, nil
 	}
@@ -401,47 +406,47 @@ func (d defaultEditionsJSON) match(bookID int64) BookMatch {
 // default_physical_edition_id. This is one GraphQL round trip.
 func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMatch, bool, error) {
 	var out struct {
-		Editions []matchedEditionJSON `json:"editions"`
+		ByASIN   []matchedEditionJSON `json:"by_asin"`
+		ByISBN   []matchedEditionJSON `json:"by_isbn"`
 		Mappings []mappingJSON        `json:"book_mappings"`
 	}
-	// Only filter on the identifiers we have: most Audible items carry an
-	// ASIN but no ISBN, and an empty-string filter must never match.
-	var params, filters []string
+	// Only query the identifiers we have: most Audible items carry an ASIN
+	// but no ISBN, and an empty-string filter must never match. The ASIN
+	// and ISBN editions are separate fields, so a crowd of ISBN editions
+	// can't push an exact ASIN edition past the limit.
+	var params, fields []string
 	vars := map[string]any{}
 	if isbn != "" {
 		params = append(params, "$isbn: String!")
-		filters = append(filters, "{isbn_13: {_eq: $isbn}}", "{isbn_10: {_eq: $isbn}}")
+		fields = append(fields, `by_isbn: editions(where: {_or: [{isbn_13: {_eq: $isbn}}, {isbn_10: {_eq: $isbn}}]}, order_by: {id: asc}, limit: 10) { `+matchedEditionFields+` }`)
 		vars["isbn"] = isbn
 	}
-	mappings := ""
 	if asin != "" {
 		params = append(params, "$asin: String!", "$asinIDs: [String!]!", "$platform: Int!")
-		filters = append(filters, "{asin: {_eq: $asin}}")
+		fields = append(fields,
+			`by_asin: editions(where: {asin: {_eq: $asin}}, order_by: {id: asc}, limit: 10) { `+matchedEditionFields+` }`,
+			`book_mappings(where: {platform_id: {_eq: $platform}, external_id: {_in: $asinIDs}}, order_by: {id: asc}, limit: 10) {
+			book_id
+			book { `+defaultEditionsFields+` }
+			edition { `+matchedEditionFields+` }
+		}`)
 		vars["asin"] = asin
 		vars["asinIDs"] = []string{AudibleExternalID(asin), asin}
 		vars["platform"] = AudiblePlatformID
-		mappings = `
-		book_mappings(where: {platform_id: {_eq: $platform}, external_id: {_in: $asinIDs}}, limit: 10) {
-			book_id
-			book { ` + defaultEditionsFields + ` }
-			edition { ` + matchedEditionFields + ` }
-		}`
 	}
-	if len(filters) == 0 {
+	if len(fields) == 0 {
 		return BookMatch{}, false, nil
 	}
 	query := `query FindByISBNOrASIN(` + strings.Join(params, ", ") + `) {
-		editions(where: {_or: [` + strings.Join(filters, ", ") + `]}, limit: 10) { ` + matchedEditionFields + ` }` + mappings + `
+		` + strings.Join(fields, "\n\t\t") + `
 	}`
-	cost := 1
-	if mappings != "" {
-		cost = 2 // editions and book_mappings
-	}
-	if err := c.doCost(ctx, cost, query, vars, &out); err != nil {
+	// Hardcover charges one request per top-level field.
+	if err := c.doCost(ctx, len(fields), query, vars, &out); err != nil {
 		return BookMatch{}, false, err
 	}
 
-	best, ok := bestIdentifierMatch(out.Mappings, out.Editions, asin)
+	editions := append(out.ByASIN, out.ByISBN...)
+	best, ok := bestIdentifierMatch(out.Mappings, editions, asin)
 	return best, ok, nil
 }
 
@@ -461,6 +466,13 @@ type identifierCandidate struct {
 	bookID  int64
 	edition *matchedEditionJSON // the audiobook edition to use, for the audiobook ranks
 	book    *defaultEditionsJSON
+}
+
+func (c identifierCandidate) editionID() int64 {
+	if c.edition != nil {
+		return c.edition.ID
+	}
+	return 0
 }
 
 func (c identifierCandidate) match() BookMatch {
@@ -511,7 +523,14 @@ func bestIdentifierMatch(mappings []mappingJSON, editions []matchedEditionJSON, 
 	if len(cands) == 0 {
 		return BookMatch{}, false
 	}
-	slices.SortStableFunc(cands, func(a, b identifierCandidate) int { return int(a.rank) - int(b.rank) })
+	// Strongest rank first; within a rank, the lowest edition id, so equal
+	// candidates on one book always pick the same edition.
+	slices.SortStableFunc(cands, func(a, b identifierCandidate) int {
+		if a.rank != b.rank {
+			return int(a.rank) - int(b.rank)
+		}
+		return cmp.Compare(a.editionID(), b.editionID())
+	})
 	top := cands[0]
 	for _, c := range cands[1:] {
 		if c.rank != top.rank {
