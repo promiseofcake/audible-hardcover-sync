@@ -76,6 +76,9 @@ func TestClient_FindBookByISBN_Found(t *testing.T) {
 	if !found || match.BookID != 777 {
 		t.Errorf("FindBookByISBN() = (%+v, %v), want BookID 777", match, found)
 	}
+	if !match.Exact {
+		t.Errorf("FindBookByISBN() Exact = false, want true for an identifier match")
+	}
 	if match.EditionID == nil || *match.EditionID != 999 {
 		t.Errorf("FindBookByISBN() EditionID = %v, want 999 (book.default_audio_edition_id)", match.EditionID)
 	}

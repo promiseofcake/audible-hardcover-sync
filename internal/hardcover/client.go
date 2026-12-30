@@ -365,6 +365,10 @@ type BookMatch struct {
 	ASINLinked bool
 	// Slug is the book's page name on hardcover.app, "" when unknown.
 	Slug string
+	// Exact means an identifier (the ASIN, its Audible link or the ISBN)
+	// found the book; Score is the fuzzy match score otherwise.
+	Exact bool
+	Score float64
 	// EditionUnknown means looking up the edition failed, so EditionID and
 	// Audiobook say nothing; the match isn't recorded, and a later sync
 	// looks again.
@@ -479,6 +483,7 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 
 	editions := append(out.ByASIN, out.ByISBN...)
 	best, ok := bestIdentifierMatch(out.Mappings, editions, asin)
+	best.Exact = ok
 	return best, ok, nil
 }
 

@@ -84,7 +84,9 @@ func storedDecision(t *testing.T, store *state.Store, asin string) state.Decisio
 	return rb.Decision
 }
 
-func TestRun_ConfirmAllHoldsBooks(t *testing.T) {
+func TestRun_ConfirmAllHoldsBooksThatNeedYou(t *testing.T) {
+	// A clean match (here the ASIN's Audible link) syncs without waiting;
+	// a book with no match waits for review.
 	fh := newFakeHardcover()
 	fh.byASIN = map[string]int64{"A1": 777}
 	store := newTestStore(t)
@@ -94,17 +96,78 @@ func TestRun_ConfirmAllHoldsBooks(t *testing.T) {
 		{ASIN: "A2", Title: "Unmatchable", IsFinished: true, PercentComplete: 100},
 	}
 	res := runMode(t, "confirm_all", items, fh, store, fn)
-	if res.Waiting != 2 || res.Synced != 0 || res.Unmatched != 0 {
-		t.Errorf("Result = %+v, want Waiting 2 only", res)
+	if res.Waiting != 1 || res.Synced != 1 || res.Unmatched != 0 {
+		t.Errorf("Result = %+v, want Synced 1, Waiting 1", res)
 	}
-	if len(fh.inserted) != 0 || len(fn.notified) != 0 {
-		t.Errorf("inserted %v notified %v, want none", fh.inserted, fn.notified)
+	if _, ok := fh.inserted[777]; !ok || len(fh.inserted) != 1 {
+		t.Errorf("inserted %v, want only the clean match", fh.inserted)
+	}
+	if d := storedDecision(t, store, "A1"); d != state.DecisionSync {
+		t.Errorf("A1 decision = %q, want sync", d)
 	}
 	if bs, _ := store.Get("A2"); bs != nil {
 		t.Errorf("held book got sync state %+v", bs)
 	}
-	if rb, _ := store.ReviewBook("A2"); rb == nil || rb.Title != "Unmatchable" {
-		t.Errorf("review row = %+v, want recorded", rb)
+	if rb, _ := store.ReviewBook("A2"); rb == nil || rb.Title != "Unmatchable" || rb.Decision != state.DecisionNone {
+		t.Errorf("review row = %+v, want recorded and undecided", rb)
+	}
+}
+
+func TestRun_ConfirmAllCleanMatchRules(t *testing.T) {
+	tests := []struct {
+		name     string
+		item     audible.LibraryItem
+		setup    func(fh *fakeHardcover)
+		wantSync bool
+	}{
+		{"strict title and author with an audiobook syncs",
+			audible.LibraryItem{ASIN: "B1", Title: "Dune", Author: "Frank Herbert", IsFinished: true, PercentComplete: 100},
+			func(fh *fakeHardcover) {
+				fh.searchResults["Dune Frank Herbert"] = []hardcover.SearchResult{{ID: 10, Title: "Dune", AuthorNames: []string{"Frank Herbert"}}}
+				fh.audioEditionByBook[10] = 101
+			}, true},
+		{"strict match without an audiobook waits",
+			audible.LibraryItem{ASIN: "B1", Title: "Dune", Author: "Frank Herbert", IsFinished: true, PercentComplete: 100},
+			func(fh *fakeHardcover) {
+				fh.searchResults["Dune Frank Herbert"] = []hardcover.SearchResult{{ID: 10, Title: "Dune", AuthorNames: []string{"Frank Herbert"}}}
+			}, false},
+		{"shared book with an Audible link waits",
+			audible.LibraryItem{ASIN: "B1", Title: "Dune", Shared: true, IsFinished: true, PercentComplete: 100},
+			func(fh *fakeHardcover) { fh.byASIN = map[string]int64{"B1": 777} }, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fh := newFakeHardcover()
+			tt.setup(fh)
+			store := newTestStore(t)
+			res := runMode(t, "confirm_all", []audible.LibraryItem{tt.item}, fh, store, &fakeNotifier{})
+			synced := len(fh.inserted) == 1
+			if synced != tt.wantSync {
+				t.Errorf("synced = %v (%+v), want %v", synced, res, tt.wantSync)
+			}
+			if !tt.wantSync && res.Waiting != 1 {
+				t.Errorf("Result = %+v, want Waiting 1", res)
+			}
+		})
+	}
+}
+
+func TestRun_ConfirmAllLooseMatchWaits(t *testing.T) {
+	// Above the user's own Loose confidence but below Strict: not clean.
+	fh := newFakeHardcover()
+	fh.searchResults["Dune Frank Herbert"] = []hardcover.SearchResult{{ID: 10, Title: "Dune Messiah", AuthorNames: []string{"Frank Herbert"}}}
+	fh.audioEditionByBook[10] = 101
+	store := newTestStore(t)
+	res, err := Run(context.Background(), Deps{
+		Audible:   &fakeAudible{items: []audible.LibraryItem{{ASIN: "B1", Title: "Dune", Author: "Frank Herbert", IsFinished: true, PercentComplete: 100}}},
+		Hardcover: fh, Store: store, Notifier: &fakeNotifier{},
+		MatchConfidence: 0.55, SyncMode: ModeConfirmAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Waiting != 1 || len(fh.inserted) != 0 {
+		t.Errorf("Result = %+v, inserted %v; want it held", res, fh.inserted)
 	}
 }
 
@@ -149,12 +212,13 @@ func TestRun_SkipSharedSkipsWithoutDecision(t *testing.T) {
 }
 
 func TestRun_ModeSwitchSyncsWaiting(t *testing.T) {
+	// Found by ISBN with no audiobook edition: not clean, so held.
 	fh := newFakeHardcover()
-	fh.byASIN = map[string]int64{"A1": 777, "A2": 888}
+	fh.byISBN = map[string]int64{"I1": 777, "I2": 888}
 	store := newTestStore(t)
 	items := []audible.LibraryItem{
-		{ASIN: "A1", IsFinished: true, PercentComplete: 100},
-		{ASIN: "A2", IsFinished: true, PercentComplete: 100},
+		{ASIN: "A1", ISBN13: "I1", IsFinished: true, PercentComplete: 100},
+		{ASIN: "A2", ISBN13: "I2", IsFinished: true, PercentComplete: 100},
 	}
 	runMode(t, "confirm_all", items, fh, store, &fakeNotifier{})
 	if err := store.SetDecision([]string{"A2"}, state.DecisionNotWanted); err != nil {

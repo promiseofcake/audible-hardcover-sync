@@ -83,6 +83,7 @@ type Deps struct {
 	// but no match (maxExtraSearches).
 	lookupBudget *int
 	searchBudget *int
+	cleanBudget  *int
 }
 
 // spend takes one from budget, reporting whether any was left. A nil
@@ -147,8 +148,8 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 	}
 
 	var newlyUnmatched []state.BookState
-	lookups, searches := maxEditionLookups, maxExtraSearches
-	d.lookupBudget, d.searchBudget = &lookups, &searches
+	lookups, searches, cleanChecks := maxEditionLookups, maxExtraSearches, maxCleanChecks
+	d.lookupBudget, d.searchBudget, d.cleanBudget = &lookups, &searches, &cleanChecks
 
 	for _, item := range items {
 		status, statusID, ok := desiredStatus(item)
@@ -170,13 +171,29 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			result.Errored++ // decision unknown: no Hardcover writes
 			continue
 		}
+		var preResolved *hardcover.BookMatch
 		if !allowed(d.SyncMode, item, rb) {
-			if Held(d.SyncMode, item.Shared, decisionOf(rb)) {
-				result.Waiting++
-			} else {
-				result.Skipped++
+			held := Held(d.SyncMode, item.Shared, decisionOf(rb))
+			if held {
+				// Under "Confirm every book" a clean match doesn't wait:
+				// only the books that need the user are held.
+				m, isClean, err := cleanMatch(ctx, d, item, prior)
+				if errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
+					return result, err
+				}
+				if isClean {
+					preResolved = &m
+					held = false
+				}
 			}
-			continue
+			if preResolved == nil {
+				if held {
+					result.Waiting++
+				} else {
+					result.Skipped++
+				}
+				continue
+			}
 		}
 
 		if prior != nil && !prior.Unmatched && prior.Status == status && !progressedSince(item, status, prior) {
@@ -190,7 +207,13 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			continue
 		}
 
-		resolved, resolvedErr := resolveBookID(ctx, d, item, prior)
+		var resolved hardcover.BookMatch
+		var resolvedErr error
+		if preResolved != nil {
+			resolved = *preResolved
+		} else {
+			resolved, resolvedErr = resolveBookID(ctx, d, item, prior)
+		}
 		if resolvedErr != nil {
 			slog.Error("resolve hardcover book id", "asin", item.ASIN, "error", resolvedErr)
 			result.Errored++
@@ -421,6 +444,35 @@ func needsRefresh(rec *state.EditionRecord) bool {
 	return !rec.ASINLinked && time.Since(rec.UpdatedAt) > editionRefreshAge
 }
 
+// CleanScore is the fuzzy match score of a clean match: the Strict match
+// confidence.
+const CleanScore = 0.95
+
+// maxCleanChecks caps how many held books a sync looks up to see whether
+// they match cleanly; the rest wait for the next sync.
+const maxCleanChecks = 25
+
+// cleanMatch looks up a book held by "Confirm every book" (shared books
+// stay held) and reports whether it matches cleanly: an audiobook edition
+// found by an identifier (the ASIN, its Audible link or the ISBN), by a
+// Strict title and author match, or on the book the user matched by hand.
+// Lookups only read, and come out of a budget.
+func cleanMatch(ctx context.Context, d Deps, item audible.LibraryItem, prior *state.BookState) (hardcover.BookMatch, bool, error) {
+	if d.SyncMode != ModeConfirmAll || item.Shared || !spend(d.cleanBudget) {
+		return hardcover.BookMatch{}, false, nil
+	}
+	m, err := resolveBookID(ctx, d, item, prior)
+	if err != nil {
+		if !errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
+			slog.Error("check for a clean match", "asin", item.ASIN, "error", err)
+		}
+		return hardcover.BookMatch{}, false, err
+	}
+	manual := prior != nil && prior.HardcoverBookID != nil && !prior.Unmatched
+	clean := m.BookID != 0 && m.Audiobook && !m.EditionUnknown && (m.Exact || m.ASINLinked || m.Score >= CleanScore || manual)
+	return m, clean, nil
+}
+
 // maxEditionLookups caps how many optional edition lookups a sync makes:
 // for unchanged books that have no record yet, and to refresh old
 // unlinked records. A large library synced before editions were recorded
@@ -555,6 +607,7 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 		}
 		match.BookID = bookID
 		match.ASINLinked = false
+		match.Score = score
 		if match.Slug == "" {
 			match.Slug = results[idx].Slug
 		}
