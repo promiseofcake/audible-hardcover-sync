@@ -62,15 +62,10 @@ func (a *App) ReviewBooks(filter, q string) ([]ReviewItem, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !can {
-			// A synced book with no logged write can still be removed:
-			// that deletes the user's whole library entry.
-			if _, err := a.syncedBookID(b.ASIN); err == nil {
-				can = true
-			} else if !errors.Is(err, ErrNothingToRemove) {
-				return nil, err
-			}
-		}
+		// A book set to sync with no logged write can still be removed:
+		// that deletes the user's own library entry, wherever Remove finds
+		// it, or says the book isn't on their shelf.
+		can = can || b.Decision == state.DecisionSync
 		items = append(items, ReviewItem{
 			ASIN: b.ASIN, Title: b.Title, Author: b.Author, CoverURL: b.CoverURL,
 			Shared: b.Shared, Status: b.Status, PercentComplete: b.PercentComplete,
@@ -148,7 +143,12 @@ type hardcoverRemover interface {
 	UpdateUserBookStatus(ctx context.Context, userBookID int64, statusID int, rating *int, userDate *time.Time, editionID *int64) (hardcover.Entry, error)
 	ClearReadFinishDate(ctx context.Context, readID int64) error
 	UserBookIDForBook(ctx context.Context, bookID int64) (int64, bool, error)
+	FindBookByISBN(ctx context.Context, isbn, asin string) (hardcover.BookMatch, bool, error)
 }
+
+// ErrNotInLibrary means the book isn't in the user's Hardcover library,
+// under any book it matches, so Remove has nothing to delete.
+var ErrNotInLibrary = errors.New("this book isn't on your Hardcover shelf, so there's nothing to remove")
 
 func (a *App) remover() (hardcoverRemover, error) {
 	if a.removeHC != nil {
@@ -173,34 +173,45 @@ type RemovePreview struct {
 	Unlogged bool
 }
 
-// syncedBookID returns the Hardcover book asin is synced to, for a book
-// with no logged writes, or ErrNothingToRemove.
-func (a *App) syncedBookID(asin string) (int64, error) {
-	bs, err := a.store.Get(asin)
-	if err != nil {
-		return 0, err
-	}
-	if bs == nil || bs.Unmatched || bs.HardcoverBookID == nil {
-		return 0, ErrNothingToRemove
-	}
-	return *bs.HardcoverBookID, nil
-}
 
-// libraryEntry finds the user's own library entry for the book asin is
-// synced to, for Remove on a book the sync logged no write for.
+// libraryEntry finds the user's own library entry for asin, for Remove on
+// a book the sync logged no write for. It tries, read-only, each Hardcover
+// book the ASIN may be on: the book it is synced to, the book its edition
+// record names, and the book Hardcover links the ASIN to, since Hardcover
+// can merge or move books after the sync matched one.
 func (a *App) libraryEntry(ctx context.Context, hc hardcoverRemover, asin string) (int64, error) {
-	bookID, err := a.syncedBookID(asin)
+	var candidates []int64
+	add := func(id int64) {
+		if id != 0 && !slices.Contains(candidates, id) {
+			candidates = append(candidates, id)
+		}
+	}
+	if bs, err := a.store.Get(asin); err != nil {
+		return 0, err
+	} else if bs != nil && bs.HardcoverBookID != nil {
+		add(*bs.HardcoverBookID)
+	}
+	if rec, err := a.store.Edition(asin); err != nil {
+		return 0, err
+	} else if rec != nil {
+		add(rec.BookID)
+	}
+	for _, bookID := range candidates {
+		if id, ok, err := hc.UserBookIDForBook(ctx, bookID); err != nil || ok {
+			return id, err
+		}
+	}
+	// Not under a book we know: ask Hardcover where the ASIN is.
+	m, found, err := hc.FindBookByISBN(ctx, "", asin)
 	if err != nil {
 		return 0, err
 	}
-	id, ok, err := hc.UserBookIDForBook(ctx, bookID)
-	if err != nil {
-		return 0, err
+	if found && !slices.Contains(candidates, m.BookID) {
+		if id, ok, err := hc.UserBookIDForBook(ctx, m.BookID); err != nil || ok {
+			return id, err
+		}
 	}
-	if !ok {
-		return 0, ErrNothingToRemove
-	}
-	return id, nil
+	return 0, ErrNotInLibrary
 }
 
 // actionsFor returns the logged writes for asin, or ErrNothingToRemove.
@@ -310,7 +321,7 @@ func (a *App) previewUnlogged(ctx context.Context, asin string) (RemovePreview, 
 		return RemovePreview{}, err
 	}
 	if d == nil {
-		return RemovePreview{}, ErrNothingToRemove
+		return RemovePreview{}, ErrNotInLibrary
 	}
 	p := RemovePreview{Deletes: []string{"the book from your Hardcover library"}, AlsoDeletes: []string{}, Unlogged: true}
 	if d.Rating != nil {

@@ -119,7 +119,7 @@ type removePreviewDTO struct {
 // removeStatus maps a Remove error to an HTTP status.
 func removeStatus(err error) int {
 	switch {
-	case errors.Is(err, app.ErrNothingToRemove):
+	case errors.Is(err, app.ErrNothingToRemove), errors.Is(err, app.ErrNotInLibrary):
 		return http.StatusNotFound
 	case errors.Is(err, app.ErrSyncRunning):
 		return http.StatusConflict

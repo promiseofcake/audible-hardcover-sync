@@ -112,7 +112,13 @@ export default function ReviewPage({ onChanged = () => {} }: ReviewPageProps) {
     try {
       setRemoving({ item, preview: await previewRemove(item.asin) })
     } catch (err) {
-      setError(`Couldn't check what Remove would delete — ${errorMessage(err)}.`)
+      const message = errorMessage(err)
+      // A book that isn't on the shelf gets the server's plain sentence.
+      setError(
+        message.includes("isn't on your Hardcover shelf")
+          ? `${message.charAt(0).toUpperCase()}${message.slice(1)}.`
+          : `Couldn't check what Remove would delete — ${message}.`,
+      )
     }
   }
 

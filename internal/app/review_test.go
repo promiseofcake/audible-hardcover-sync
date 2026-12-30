@@ -164,10 +164,12 @@ func TestHiddenFromMatches_UnseenBook(t *testing.T) {
 
 // fakeRemover records Remove's Hardcover calls in order.
 type fakeRemover struct {
-	details map[int64]*hardcover.UserBookDetails
-	entries map[int64]int64 // book id → the user's library entry
-	failOn  string
-	calls   []string
+	details  map[int64]*hardcover.UserBookDetails
+	entries  map[int64]int64 // book id → the user's library entry
+	asinBook int64           // the book Hardcover links the ASIN to, 0 for none
+	lookups  []int64         // book ids UserBookIDForBook was asked about
+	failOn   string
+	calls    []string
 }
 
 func (f *fakeRemover) step(s string) error {
@@ -194,7 +196,15 @@ func (f *fakeRemover) UpdateUserBookStatus(_ context.Context, id int64, statusID
 	return hardcover.Entry{}, f.step(call)
 }
 
+func (f *fakeRemover) FindBookByISBN(_ context.Context, _, _ string) (hardcover.BookMatch, bool, error) {
+	if f.asinBook == 0 {
+		return hardcover.BookMatch{}, false, nil
+	}
+	return hardcover.BookMatch{BookID: f.asinBook}, true, nil
+}
+
 func (f *fakeRemover) UserBookIDForBook(_ context.Context, bookID int64) (int64, bool, error) {
+	f.lookups = append(f.lookups, bookID)
 	id, ok := f.entries[bookID]
 	return id, ok, nil
 }
@@ -353,11 +363,11 @@ func TestRemove(t *testing.T) {
 func TestRemove_NoActions(t *testing.T) {
 	a := newTestApp(t, nil)
 	a.removeHC = &fakeRemover{}
-	if _, err := a.PreviewRemove(context.Background(), "B1"); !errors.Is(err, ErrNothingToRemove) {
-		t.Errorf("PreviewRemove() error = %v, want ErrNothingToRemove", err)
+	if _, err := a.PreviewRemove(context.Background(), "B1"); !errors.Is(err, ErrNotInLibrary) {
+		t.Errorf("PreviewRemove() error = %v, want ErrNotInLibrary", err)
 	}
-	if err := a.Remove(context.Background(), "B1"); !errors.Is(err, ErrNothingToRemove) {
-		t.Errorf("Remove() error = %v, want ErrNothingToRemove", err)
+	if err := a.Remove(context.Background(), "B1"); !errors.Is(err, ErrNotInLibrary) {
+		t.Errorf("Remove() error = %v, want ErrNotInLibrary", err)
 	}
 }
 
@@ -463,7 +473,51 @@ func TestRemove_UnloggedBookNotInTheLibrary(t *testing.T) {
 	book := int64(77)
 	a.store.Upsert(state.BookState{ASIN: "B9", HardcoverBookID: &book})
 	a.removeHC = &fakeRemover{}
-	if err := a.Remove(context.Background(), "B9"); !errors.Is(err, ErrNothingToRemove) {
-		t.Errorf("Remove() = %v, want ErrNothingToRemove", err)
+	if _, err := a.PreviewRemove(context.Background(), "B9"); !errors.Is(err, ErrNotInLibrary) {
+		t.Errorf("PreviewRemove() = %v, want ErrNotInLibrary", err)
+	}
+	if err := a.Remove(context.Background(), "B9"); !errors.Is(err, ErrNotInLibrary) {
+		t.Errorf("Remove() = %v, want ErrNotInLibrary", err)
+	}
+}
+
+func TestRemove_FindsTheEntryWhereHardcoverLinksTheASIN(t *testing.T) {
+	// The sync matched book 77, but the user's entry is on book 88, where
+	// Hardcover now has the ASIN (books get merged and moved).
+	a := newTestApp(t, nil)
+	book := int64(77)
+	a.store.SeeReviewBook(state.ReviewBook{ASIN: "B9", Title: "Dune", FirstSeen: time.Now()})
+	a.store.SetDecision([]string{"B9"}, state.DecisionSync)
+	a.store.Upsert(state.BookState{ASIN: "B9", HardcoverBookID: &book})
+	f := &fakeRemover{
+		asinBook: 88,
+		entries:  map[int64]int64{88: 400},
+		details:  map[int64]*hardcover.UserBookDetails{400: {}},
+	}
+	a.removeHC = f
+	if _, err := a.PreviewRemove(context.Background(), "B9"); err != nil {
+		t.Fatalf("PreviewRemove() = %v", err)
+	}
+	if err := a.Remove(context.Background(), "B9"); err != nil {
+		t.Fatalf("Remove() = %v", err)
+	}
+	if !reflect.DeepEqual(f.calls, []string{"delete entry 400"}) {
+		t.Errorf("calls = %v, want the entry on book 88 deleted", f.calls)
+	}
+}
+
+func TestRemove_BookWithNoSyncStateIsLookedUpByASIN(t *testing.T) {
+	// Set to sync but never matched locally: Remove still finds the entry.
+	a := newTestApp(t, nil)
+	a.store.SeeReviewBook(state.ReviewBook{ASIN: "B9", Title: "Dune", FirstSeen: time.Now()})
+	a.store.SetDecision([]string{"B9"}, state.DecisionSync)
+	f := &fakeRemover{asinBook: 88, entries: map[int64]int64{88: 400}, details: map[int64]*hardcover.UserBookDetails{400: {}}}
+	a.removeHC = f
+	items, _ := a.ReviewBooks("synced", "")
+	if len(items) != 1 || !items[0].CanRemove {
+		t.Fatalf("items = %+v, want B9 removable", items)
+	}
+	if err := a.Remove(context.Background(), "B9"); err != nil {
+		t.Fatalf("Remove() = %v", err)
 	}
 }
