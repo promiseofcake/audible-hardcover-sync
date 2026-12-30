@@ -177,3 +177,40 @@ func TestBestMatch_IgnoresSubtitleDifference(t *testing.T) {
 		t.Errorf("short title score = %v, want well below a match", short)
 	}
 }
+
+func TestBestMatch_SeriesTitlesWithDifferentSubtitlesDontMatch(t *testing.T) {
+	_, score, _ := BestMatch("Mistborn: The Well of Ascension", "Brandon Sanderson",
+		[]CandidateInfo{{Title: "Mistborn: The Final Empire", Author: "Brandon Sanderson"}})
+	if score >= 0.95 {
+		t.Errorf("score = %v, want below Strict for another book in the series", score)
+	}
+	_, score, _ = BestMatch("Star Wars: Heir to the Empire", "Timothy Zahn",
+		[]CandidateInfo{{Title: "Star Wars: Thrawn", Author: "Timothy Zahn"}})
+	if score >= 0.95 {
+		t.Errorf("score = %v, want below Strict for another Star Wars book", score)
+	}
+	_, score, _ = BestMatch("Mistborn: The Final Empire", "Brandon Sanderson",
+		[]CandidateInfo{{Title: "Mistborn: The Final Empire", Author: "Brandon Sanderson"}})
+	if score < 0.95 {
+		t.Errorf("score = %v, want a match for the same book", score)
+	}
+}
+
+func TestTitlesMatch(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want bool
+	}{
+		{"Project Hail Mary: A Novel", "Project Hail Mary", true},
+		{"Dune (Unabridged)", "dune", true},
+		{"Mistborn: The Final Empire", "Mistborn: The Well of Ascension", false},
+		{"It: A Novel", "It", false},
+		{"Dune", "Dune Messiah", false},
+		{"", "", false},
+	}
+	for _, tt := range tests {
+		if got := TitlesMatch(tt.a, tt.b); got != tt.want {
+			t.Errorf("TitlesMatch(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
+	}
+}

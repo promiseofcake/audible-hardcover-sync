@@ -18,14 +18,18 @@ interface AddFromAudibleProps {
 export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded }: AddFromAudibleProps) {
   const [busy, setBusy] = useState(false)
   const [pending, setPending] = useState(false)
+  // The book the server anchored a pending import to, so Check again
+  // checks against the same book.
+  const [anchor, setAnchor] = useState<number | undefined>(hardcoverBookId)
   const [error, setError] = useState<string | null>(null)
 
   const run = async (check: boolean) => {
     setBusy(true)
     setError(null)
     try {
-      const result = await importFromAudible(asin, hardcoverBookId, check)
+      const result = await importFromAudible(asin, check ? anchor : hardcoverBookId, check)
       if (result.status === 'pending') {
+        setAnchor(result.hardcoverBookId || hardcoverBookId)
         setPending(true)
       } else {
         setPending(false)

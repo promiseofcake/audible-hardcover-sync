@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -71,6 +72,10 @@ func (s *Server) handleMissingEditions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDismissEdition(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
 	if err := s.store.DismissEdition(r.PathValue("asin")); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -98,12 +103,11 @@ type audibleImportResponse struct {
 }
 
 // existingBook looks for exactly one Hardcover book with the same title
-// and author as bs, so an import without a chosen book adds the audiobook
+// (a subtitle on one side only is allowed) and author as bs, so an import without a chosen book adds the audiobook
 // edition there instead of creating a duplicate book. It returns nil when
 // there is none, or more than one.
 func existingBook(ctx context.Context, imp AudibleImporter, bs state.BookState) (*int64, error) {
-	title := matcher.NormalizeTitle(bs.Title)
-	if title == "" {
+	if matcher.NormalizeTitle(bs.Title) == "" {
 		return nil, nil
 	}
 	author := matcher.NormalizeAuthor(bs.Author)
@@ -113,7 +117,7 @@ func existingBook(ctx context.Context, imp AudibleImporter, bs state.BookState) 
 	}
 	var found []int64
 	for _, r := range results {
-		if matcher.NormalizeTitle(r.Title) != title {
+		if !matcher.TitlesMatch(bs.Title, r.Title) {
 			continue
 		}
 		if author != "" && !slices.ContainsFunc(r.AuthorNames, func(a string) bool { return matcher.NormalizeAuthor(a) == author }) {
@@ -129,9 +133,42 @@ func existingBook(ctx context.Context, imp AudibleImporter, bs state.BookState) 
 	return &found[0], nil
 }
 
+// checkSameOrigin refuses a request another site's page made, so a page
+// the user visits can't make their token write to Hardcover's catalog. A
+// browser marks such requests with Sec-Fetch-Site, or with an Origin that
+// isn't this server. Requests without either header (curl, old
+// browsers) pass.
+func checkSameOrigin(r *http.Request) error {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		// The browser vouches for it, even behind a proxy that rewrites Host.
+		return nil
+	case "":
+	default:
+		return errors.New("refused a request from another site")
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return errors.New("refused a request from another site")
+		}
+	}
+	return nil
+}
+
 // handleAudibleImport imports a book from the user's Audible library into
 // Hardcover's catalog and matches the book to the result.
 func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
+	// A JSON content type can't be sent by a plain cross-site form or
+	// fetch without a preflight this server never answers.
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "application/json") {
+		writeError(w, http.StatusUnsupportedMediaType, errors.New("send the request as application/json"))
+		return
+	}
 	var req audibleImportRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, errors.New("invalid request body"))
@@ -162,7 +199,8 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.HardcoverBookID == nil && !req.Check {
+	// A check uses the same anchor as the import it checks.
+	if req.HardcoverBookID == nil {
 		id, err := existingBook(r.Context(), imp, *bs)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, fmt.Errorf("couldn't check Hardcover for this book before adding it: %v", err))
@@ -192,7 +230,12 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.Pending {
-		writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending"})
+		// Return the anchor so Check again checks against the same book.
+		pending := audibleImportResponse{Status: "pending"}
+		if req.HardcoverBookID != nil {
+			pending.HardcoverBookID = *req.HardcoverBookID
+		}
+		writeJSON(w, http.StatusAccepted, pending)
 		return
 	}
 
@@ -214,6 +257,9 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetEdition(state.EditionRecord{
 		ASIN: req.ASIN, BookID: bookID, EditionID: &editionID, Audiobook: true, ASINLinked: res.Linked,
 		Slug: res.Slug, Title: bs.Title, Author: bs.Author, CoverURL: bs.CoverURL,
+		// Imported: another press couldn't do more, even when Hardcover
+		// didn't link the ASIN, so the book leaves the Editions page.
+		Dismissed: true,
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

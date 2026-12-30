@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -103,5 +104,73 @@ func TestRun_CachedMatchLooksUpEditionOnce(t *testing.T) {
 	runEditions(t, fh, store, item)
 	if fh.identifierLookups != lookups {
 		t.Errorf("identifier lookups went from %d to %d, want the recorded edition reused", lookups, fh.identifierLookups)
+	}
+}
+
+func TestRun_NoSecondSearchWhenTheFirstFoundBooks(t *testing.T) {
+	fh := newFakeHardcover()
+	fh.searchResults["Dune Frank Herbert"] = []hardcover.SearchResult{{ID: 10, Title: "Dune Messiah", AuthorNames: []string{"Frank Herbert"}}}
+	fh.searchResults["Dune"] = []hardcover.SearchResult{{ID: 11, Title: "Dune", AuthorNames: []string{"Frank Herbert"}}}
+	res := runEditions(t, fh, newTestStore(t), audible.LibraryItem{ASIN: "B1", Title: "Dune", Author: "Frank Herbert", PercentComplete: 40})
+	if res.Unmatched != 1 || !slices.Equal(fh.searched, []string{"Dune Frank Herbert"}) {
+		t.Errorf("unmatched = %d, searched = %q; want one search and unmatched", res.Unmatched, fh.searched)
+	}
+}
+
+func TestRun_BackfillsEditionsOfUnchangedBooks(t *testing.T) {
+	fh := newFakeHardcover()
+	store := newTestStore(t)
+	var items []audible.LibraryItem
+	for i := range maxEditionBackfills + 5 {
+		id := int64(100 + i)
+		asin := fmt.Sprintf("B%09d", i)
+		if err := store.Upsert(state.BookState{ASIN: asin, Status: state.StatusFinished, PercentComplete: 100, HardcoverBookID: &id}); err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, audible.LibraryItem{ASIN: asin, Title: "Book", IsFinished: true, PercentComplete: 100})
+	}
+
+	res := runEditions(t, fh, store, items...)
+	if res.Unchanged != len(items) {
+		t.Fatalf("Unchanged = %d, want %d", res.Unchanged, len(items))
+	}
+	recorded := 0
+	for _, it := range items {
+		if rec, _ := store.Edition(it.ASIN); rec != nil {
+			recorded++
+		}
+	}
+	if recorded != maxEditionBackfills {
+		t.Errorf("recorded = %d, want the first %d", recorded, maxEditionBackfills)
+	}
+	runEditions(t, fh, store, items...)
+	recorded = 0
+	for _, it := range items {
+		if rec, _ := store.Edition(it.ASIN); rec != nil {
+			recorded++
+		}
+	}
+	if recorded != len(items) {
+		t.Errorf("after a second sync recorded = %d, want all %d", recorded, len(items))
+	}
+}
+
+func TestRun_PromotionUsesLinkedAudiobookEdition(t *testing.T) {
+	fh := newFakeHardcover()
+	fh.byASIN = map[string]int64{"A1": 777}
+	fh.audioEdition[777] = 42 // the book's default audiobook
+	fh.userBooks[777] = hardcover.UserBook{ID: 200, BookID: 777, StatusID: hardcover.StatusWantToRead, EditionID: int64Ptr(7)}
+	store := newTestStore(t)
+	// The ASIN is linked to another audiobook edition, 55.
+	if err := store.SetEdition(state.EditionRecord{ASIN: "A1", BookID: 777, EditionID: int64Ptr(55), Audiobook: true, ASINLinked: true}); err != nil {
+		t.Fatal(err)
+	}
+	id := int64(777)
+	store.Upsert(state.BookState{ASIN: "A1", Status: state.StatusNotStarted, HardcoverBookID: &id})
+
+	runEditions(t, fh, store, audible.LibraryItem{ASIN: "A1", Title: "X", PercentComplete: 30})
+	call, moved := fh.statusUpdates[200]
+	if !moved || call.editionID == nil || *call.editionID != 55 {
+		t.Errorf("status update = %+v (moved %v), want a switch to the linked edition 55", call, moved)
 	}
 }

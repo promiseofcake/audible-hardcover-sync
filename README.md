@@ -299,7 +299,8 @@ button: the import changes Hardcover's shared catalog, not just your
 library.
 
 - **Editions** lists synced books whose audiobook edition is missing on
-  Hardcover, or isn't linked to your Audible copy. **Add from Audible**
+  Hardcover, or isn't linked to your Audible copy. Books synced before this
+  version are checked a few at a time, 25 per sync. **Add from Audible**
   imports the audiobook as an edition of the book it's matched to, next to
   its ebook and print editions. **View on Hardcover** opens the book, where
   you can report anything else that's wrong (authors, duplicates) for a
@@ -311,9 +312,15 @@ library.
   the next run.
 
 An import that takes a while shows **Check again**, which reads its status
-without importing again. If Hardcover reuses an existing edition without
-linking it to the ASIN, the match is still saved and the book stays on
-Editions. Your Hardcover entry for a book keeps its current edition.
+without importing again. Each book is imported once and then leaves
+Editions, even if Hardcover reuses an existing edition without linking it
+to the ASIN; the match is still saved, and **View on Hardcover** is where
+to report the missing link. Your Hardcover entry for a book keeps its
+current edition, except a Want to Read entry, which moves to the linked
+audiobook edition when you start listening.
+
+The web UI refuses import requests made by other sites' pages, so a page
+you visit can't use your token to write to Hardcover.
 
 The import needs a token with the `write:catalog:append` scope, which the
 **E-reader / sync client** preset may not include. Without it the button
@@ -333,8 +340,9 @@ Finished books**.
   checking both Hardcover's edition records and its Audible links, and
   keeps the audiobook edition that carries the ASIN. Otherwise it falls
   back to a confidence-scored fuzzy match, searching Hardcover by title
-  and author, then by title alone. Every listed author counts, and a
-  subtitle on one side only doesn't. The fuzzy threshold is set under
+  and author, then by title alone when that finds nothing. Every listed
+  author counts, and a subtitle on one side only doesn't; two books with
+  the same series prefix and different subtitles don't match. The fuzzy threshold is set under
   **Setup → Preferences**: Strict (0.95, default), Medium (0.75) or Loose
   (0.55). The edition chosen for each book is remembered, including books
   matched by hand.

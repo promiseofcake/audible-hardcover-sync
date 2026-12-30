@@ -2,9 +2,12 @@ name: docker
 
 on:
   push:
-    branches: [main]
+    # hardcover-metadata publishes a test image of that branch.
+    branches: [main, hardcover-metadata]
     tags: ["v*"]
   pull_request:
+  # Run from the Actions tab to publish an image of any branch.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -62,6 +65,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
             type=sha
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}

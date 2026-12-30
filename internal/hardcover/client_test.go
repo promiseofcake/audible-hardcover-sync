@@ -976,3 +976,22 @@ func TestClient_FindBookByISBN_EditionASINCountsAsLinked(t *testing.T) {
 		t.Errorf("FindBookByISBN() = %+v, want linked audiobook edition 7", m)
 	}
 }
+
+func TestClient_FindBookByISBN_BookLevelAudibleLink(t *testing.T) {
+	// An Audible link with no edition still finds the book.
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		return map[string]any{
+			"editions": []map[string]any{},
+			"book_mappings": []map[string]any{{"book_id": 10, "book": map[string]any{
+				"slug": "dune", "default_ebook_edition_id": 3,
+			}}},
+		}, nil
+	})
+	m, found, err := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
+	if err != nil || !found {
+		t.Fatalf("FindBookByISBN() = %+v, %v, %v", m, found, err)
+	}
+	if m.BookID != 10 || m.EditionID == nil || *m.EditionID != 3 || m.Audiobook || m.ASINLinked || m.Slug != "dune" {
+		t.Errorf("FindBookByISBN() = %+v, want book 10 with its ebook default, not linked", m)
+	}
+}

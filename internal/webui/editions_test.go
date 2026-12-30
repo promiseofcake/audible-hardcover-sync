@@ -34,7 +34,9 @@ func (f *fakeImporter) CheckAudibleImport(ctx context.Context, asin string, book
 func postImport(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/audible-import", bytes.NewBufferString(body)))
+	req := httptest.NewRequest(http.MethodPost, "/api/audible-import", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(rec, req)
 	return rec
 }
 
@@ -178,8 +180,8 @@ func TestAudibleImport_AttachesToTheOneExistingBook(t *testing.T) {
 	if len(imp.imports) != 1 || imp.imports[0] == nil || *imp.imports[0] != 10 {
 		t.Errorf("imports = %v, want one anchored to the existing book 10", imp.imports)
 	}
-	if ed, _ := store.Edition("B08GB58KD5"); ed == nil || ed.ASINLinked {
-		t.Errorf("edition record = %+v, want not linked when Hardcover didn't add the link", ed)
+	if ed, _ := store.Edition("B08GB58KD5"); ed == nil || ed.ASINLinked || !ed.Dismissed {
+		t.Errorf("edition record = %+v, want not linked, and off the Editions page", ed)
 	}
 }
 
@@ -196,5 +198,67 @@ func TestAudibleImport_TwoExistingBooksStayUnanchored(t *testing.T) {
 	postImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
 	if len(imp.imports) != 1 || imp.imports[0] != nil {
 		t.Errorf("imports = %v, want unanchored when two books fit", imp.imports)
+	}
+}
+
+func TestAudibleImport_RefusesCrossSiteRequests(t *testing.T) {
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Unmatched: true})
+	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 10, EditionID: 55}}
+	srv := New(store, imp)
+	for name, set := range map[string]func(*http.Request){
+		"text/plain": func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") },
+		"cross-site": func(r *http.Request) {
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+		},
+		"foreign origin": func(r *http.Request) {
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Origin", "https://evil.example")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/audible-import", bytes.NewBufferString(`{"asin":"B08GB58KD5"}`))
+			set(req)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code < 400 {
+				t.Errorf("status = %d, want refused", rec.Code)
+			}
+		})
+	}
+	if len(imp.imports) != 0 {
+		t.Errorf("imports = %d, want none", len(imp.imports))
+	}
+
+	// The app's own page passes.
+	req := httptest.NewRequest(http.MethodPost, "/api/audible-import", bytes.NewBufferString(`{"asin":"B08GB58KD5"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "http://"+req.Host)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("same-origin status = %d, body %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAudibleImport_CheckKeepsTheAnchor(t *testing.T) {
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Project Hail Mary: A Novel", Author: "Andy Weir", Unmatched: true})
+	imp := &fakeImporter{
+		fakeSearcher: fakeSearcher{results: []hardcover.SearchResult{{ID: 10, Title: "Project Hail Mary", AuthorNames: []string{"Andy Weir"}}}},
+		res:          hardcover.AudibleImport{Pending: true},
+	}
+	srv := New(store, imp)
+	rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if got := decodeJSON[audibleImportResponse](t, rec); got.HardcoverBookID != 10 {
+		t.Errorf("pending response = %+v, want the anchor book 10 (subtitle on Audible's side only)", got)
+	}
+	if len(imp.imports) != 1 || imp.imports[0] == nil || *imp.imports[0] != 10 {
+		t.Errorf("imports = %v, want anchored to 10", imp.imports)
 	}
 }

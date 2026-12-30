@@ -36,3 +36,23 @@ describe('ResolvePanel', () => {
     expect(onImported).toHaveBeenCalledWith(expect.objectContaining({ hardcoverBookId: 10 }))
   })
 })
+
+describe('AddFromAudible check again', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('checks against the book the server anchored to', async () => {
+    vi.spyOn(api, 'searchHardcover').mockResolvedValue([])
+    const imp = vi
+      .spyOn(api, 'importFromAudible')
+      .mockResolvedValueOnce({ status: 'pending', hardcoverBookId: 10 })
+      .mockResolvedValueOnce({ status: 'added', hardcoverBookId: 10, editionId: 55, linked: true })
+    const user = userEvent.setup()
+    render(<ResolvePanel book={book} onConfirm={() => {}} onImported={() => {}} />)
+
+    await user.click(screen.getByRole('button', { name: 'Add to Hardcover from Audible' }))
+    await user.click(await screen.findByRole('button', { name: 'Check again' }))
+    expect(imp).toHaveBeenNthCalledWith(2, 'B08GB58KD5', 10, true)
+  })
+})

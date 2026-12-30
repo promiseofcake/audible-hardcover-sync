@@ -337,8 +337,9 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 	var out struct {
 		Editions []matchedEditionJSON `json:"editions"`
 		Mappings []struct {
-			BookID  int64               `json:"book_id"`
-			Edition *matchedEditionJSON `json:"edition"`
+			BookID  int64                `json:"book_id"`
+			Book    *defaultEditionsJSON `json:"book"`
+			Edition *matchedEditionJSON  `json:"edition"`
 		} `json:"book_mappings"`
 	}
 	// Only filter on the identifiers we have: most Audible items carry an
@@ -360,6 +361,7 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 		mappings = `
 		book_mappings(where: {platform_id: {_eq: $platform}, external_id: {_in: $asinIDs}}, limit: 5) {
 			book_id
+			book { ` + defaultEditionsFields + ` }
 			edition { ` + matchedEditionFields + ` }
 		}`
 	}
@@ -381,6 +383,9 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 		if m.Edition != nil {
 			candidates = append(candidates, *m.Edition)
 			linked[m.Edition.ID] = true
+		} else if m.BookID != 0 {
+			// A link to the book alone: use the book's defaults.
+			candidates = append(candidates, matchedEditionJSON{BookID: m.BookID, Book: m.Book})
 		}
 	}
 	for _, e := range out.Editions {

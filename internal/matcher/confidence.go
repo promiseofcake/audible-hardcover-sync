@@ -59,11 +59,14 @@ func mainTitle(normalized string) string {
 
 func titleSimilarity(a, b string) float64 {
 	na, nb := NormalizeTitle(a), NormalizeTitle(b)
+	if sa, sb, ok := sameSeriesSubtitles(na, nb); ok {
+		// "Star Wars: Thrawn" against "Star Wars: Heir to the Empire": the
+		// shared series prefix says nothing, and Jaro-Winkler rewards a
+		// shared prefix, so only the subtitles are compared.
+		return strutil.Similarity(sa, sb, jaroWinkler)
+	}
 	best := strutil.Similarity(na, nb, jaroWinkler)
-	// Compare without subtitles too, but only when both titles still have
-	// a few words of their own, so "It: A Novel" can't match "It Ends".
-	ma, mb := mainTitle(na), mainTitle(nb)
-	if (ma != na || mb != nb) && len(ma) >= 4 && len(mb) >= 4 {
+	if ma, mb, ok := subtitleOnOneSide(na, nb); ok {
 		if s := strutil.Similarity(ma, mb, jaroWinkler); s > best {
 			best = s
 		}
@@ -71,8 +74,56 @@ func titleSimilarity(a, b string) float64 {
 	return best
 }
 
-func titleAuthorScore(sourceTitle, sourceAuthor string, c CandidateInfo) (score, authorSim float64) {
-	titleSim := titleSimilarity(sourceTitle, c.Title)
+// subtitleOnOneSide returns the titles to compare without a subtitle, and
+// true, only when exactly one of the normalized titles has a subtitle:
+// "project hail mary: a novel" against "project hail mary". Two titles
+// with different subtitles are different books in a series, like
+// "mistborn: the final empire" and "mistborn: the well of ascension", so
+// they are never compared on their main titles. The main titles need a
+// few letters, so "it: a novel" can't match "it ends".
+func subtitleOnOneSide(na, nb string) (string, string, bool) {
+	ma, mb := mainTitle(na), mainTitle(nb)
+	if (ma != na) == (mb != nb) || len(ma) < 4 || len(mb) < 4 {
+		return "", "", false
+	}
+	return ma, mb, true
+}
+
+// sameSeriesSubtitles returns both subtitles, and true, when both titles
+// have a subtitle after the same main title.
+func sameSeriesSubtitles(na, nb string) (string, string, bool) {
+	ma, mb := mainTitle(na), mainTitle(nb)
+	if ma == na || mb == nb || ma != mb {
+		return "", "", false
+	}
+	return dropArticle(na[len(ma)+1:]), dropArticle(nb[len(mb)+1:]), true
+}
+
+// dropArticle trims a leading "the", "a" or "an", which would otherwise
+// count as a shared prefix.
+func dropArticle(s string) string {
+	s = strings.TrimSpace(s)
+	for _, a := range []string{"the ", "a ", "an "} {
+		if strings.HasPrefix(s, a) {
+			return strings.TrimSpace(s[len(a):])
+		}
+	}
+	return s
+}
+
+// TitlesMatch reports whether a and b are the same title once normalized,
+// allowing a subtitle on one side only.
+func TitlesMatch(a, b string) bool {
+	na, nb := NormalizeTitle(a), NormalizeTitle(b)
+	if na == nb {
+		return na != ""
+	}
+	ma, mb, ok := subtitleOnOneSide(na, nb)
+	return ok && ma == mb
+}
+
+func titleAuthorScore(sourceTitle, sourceAuthor string, c CandidateInfo) (score, authorSim, titleSim float64) {
+	titleSim = titleSimilarity(sourceTitle, c.Title)
 	authors := c.Authors
 	if len(authors) == 0 {
 		authors = []string{c.Author}
@@ -83,12 +134,12 @@ func titleAuthorScore(sourceTitle, sourceAuthor string, c CandidateInfo) (score,
 		}
 	}
 	score = 0.7*titleSim + 0.3*authorSim
-	return score, authorSim
+	return score, authorSim, titleSim
 }
 
 // BestMatch scores every candidate against the source title/author and
 // returns the index and score of the best one. If there is exactly one
-// candidate and its author similarity is >= 0.9, a +0.15 confidence bonus
+// candidate and its author and title similarities are >= 0.9, a +0.15 confidence bonus
 // is applied (capped at 1.0) — Hardcover's own search already did real
 // fuzzy title matching to produce that one result, so being the sole hit
 // with a confident author match is independent evidence beyond raw title
@@ -102,17 +153,21 @@ func BestMatch(sourceTitle, sourceAuthor string, candidates []CandidateInfo) (in
 
 	bestIdx := 0
 	bestScore := -1.0
-	var bestAuthorSim float64
+	var bestAuthorSim, bestTitleSim float64
 	for i, c := range candidates {
-		s, authorSim := titleAuthorScore(sourceTitle, sourceAuthor, c)
+		s, authorSim, titleSim := titleAuthorScore(sourceTitle, sourceAuthor, c)
 		if s > bestScore {
 			bestIdx = i
 			bestScore = s
 			bestAuthorSim = authorSim
+			bestTitleSim = titleSim
 		}
 	}
 
-	if len(candidates) == 1 && bestAuthorSim >= 0.9 {
+	// The bonus needs a close title too: Jaro-Winkler favours a shared
+	// prefix, so "Dune" scores about 0.87 against "Dune Messiah", which the
+	// bonus alone would lift past Strict.
+	if len(candidates) == 1 && bestAuthorSim >= 0.9 && bestTitleSim >= 0.9 {
 		bestScore += 0.15
 		if bestScore > 1.0 {
 			bestScore = 1.0

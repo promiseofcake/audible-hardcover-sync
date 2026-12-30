@@ -65,14 +65,15 @@ func scanEdition(scan func(dest ...any) error) (EditionRecord, error) {
 	return r, nil
 }
 
-// SetEdition saves r. A book matched to the same Hardcover book keeps its
-// Dismissed choice; a new book clears it.
+// SetEdition saves r. r.Dismissed true dismisses the book; otherwise a book
+// matched to the same Hardcover book keeps its Dismissed choice, and a new
+// book clears it.
 func (s *Store) SetEdition(r EditionRecord) error {
 	_, err := s.db.Exec(`
 		INSERT INTO book_editions (`+editionColumns+`)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(asin) DO UPDATE SET
-			dismissed = CASE WHEN book_editions.book_id = excluded.book_id THEN book_editions.dismissed ELSE excluded.dismissed END,
+			dismissed = CASE WHEN excluded.dismissed = 1 THEN 1 WHEN book_editions.book_id = excluded.book_id THEN book_editions.dismissed ELSE 0 END,
 			book_id = excluded.book_id,
 			edition_id = excluded.edition_id,
 			audiobook = excluded.audiobook,

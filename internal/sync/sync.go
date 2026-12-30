@@ -124,6 +124,7 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 	}
 
 	var newlyUnmatched []state.BookState
+	backfills := maxEditionBackfills
 
 	for _, item := range items {
 		status, statusID, ok := desiredStatus(item)
@@ -157,6 +158,9 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 		if prior != nil && !prior.Unmatched && prior.Status == status && !progressedSince(item, status, prior) {
 			if prior.HardcoverBookID != nil {
 				markSynced(d, item, rb)
+				if err := backfillEdition(ctx, d, item, *prior.HardcoverBookID, &backfills); errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
+					return result, err
+				}
 			}
 			result.Unchanged++
 			continue
@@ -369,6 +373,27 @@ func resolveCached(ctx context.Context, d Deps, item audible.LibraryItem, bookID
 	return match, nil
 }
 
+// maxEditionBackfills caps how many unchanged books a sync looks up the
+// edition for, so a large library synced before editions were recorded
+// fills in over a few syncs instead of spending its request quota at once.
+const maxEditionBackfills = 25
+
+// backfillEdition records the edition of an unchanged, already matched
+// book that has no edition record yet, so the Editions page can list it.
+// It uses one of *budget's lookups. Errors other than the quota running
+// out are logged by resolveCached and dropped.
+func backfillEdition(ctx context.Context, d Deps, item audible.LibraryItem, bookID int64, budget *int) error {
+	if *budget <= 0 {
+		return nil
+	}
+	if rec, err := d.Store.Edition(item.ASIN); err != nil || (rec != nil && rec.BookID == bookID) {
+		return nil
+	}
+	*budget--
+	_, err := resolveCached(ctx, d, item, bookID)
+	return err
+}
+
 func recordEdition(d Deps, item audible.LibraryItem, m hardcover.BookMatch) {
 	err := d.Store.SetEdition(state.EditionRecord{
 		ASIN: item.ASIN, BookID: m.BookID, EditionID: m.EditionID,
@@ -410,8 +435,9 @@ func resolveNew(ctx context.Context, d Deps, item audible.LibraryItem) (hardcove
 
 // fuzzyQueries are the searches resolveByFuzzyMatch tries in order: title
 // and author first, since Hardcover's search weighs author names, so a
-// common title by the right author ranks above namesakes; then the title
-// alone, for books whose author Hardcover spells differently.
+// common title by the right author ranks above namesakes; then, only when
+// that finds nothing, the title alone, for books whose author Hardcover
+// spells differently.
 func fuzzyQueries(item audible.LibraryItem) []string {
 	title := strings.TrimSpace(item.Title)
 	author := strings.TrimSpace(item.Author)
@@ -435,7 +461,7 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 			return hardcover.BookMatch{}, err
 		}
 		if len(results) == 0 {
-			continue
+			continue // nothing for title and author: try the title alone
 		}
 
 		candidates := make([]matcher.CandidateInfo, len(results))
@@ -449,7 +475,9 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 
 		idx, score, ok := matcher.BestMatch(item.Title, item.Author, candidates)
 		if !ok || score < d.MatchConfidence {
-			continue
+			// Unmatched books are searched again every sync, so a search
+			// that found books but no match doesn't spend a second one.
+			return hardcover.BookMatch{}, nil
 		}
 
 		bookID := results[idx].ID
