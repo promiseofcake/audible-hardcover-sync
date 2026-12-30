@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { AudibleImportResult, Status, UnmatchedBook } from '../types'
+import type { ImportItem, Status, UnmatchedBook } from '../types'
 import { fetchUnmatched, fetchUnmatchedDetail, resolveMatch, setReviewDecision } from '../api'
 import Shelf from '../components/Shelf'
 import ResolvePanel from '../components/ResolvePanel'
@@ -9,9 +9,11 @@ import AllCaughtUp from '../components/AllCaughtUp'
 interface MatchesPageProps {
   status?: Status | null
   onSyncStarted?: () => void
+  // Bumped by the page when imports finished, to reload the shelf.
+  reloadKey?: number
 }
 
-export default function MatchesPage({ status = null, onSyncStarted = () => {} }: MatchesPageProps) {
+export default function MatchesPage({ status = null, onSyncStarted = () => {}, reloadKey = 0 }: MatchesPageProps) {
   const [books, setBooks] = useState<UnmatchedBook[]>([])
   const [selectedAsin, setSelectedAsin] = useState<string | null>(null)
   const [fetchedBook, setFetchedBook] = useState<UnmatchedBook | null>(null)
@@ -34,7 +36,7 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {} }:
 
   useEffect(() => {
     reloadShelf().finally(() => setLoading(false))
-  }, [])
+  }, [reloadKey])
 
   useEffect(() => {
     if (selectedAsin !== null) fetchUnmatchedDetail(selectedAsin).then(setFetchedBook)
@@ -77,7 +79,7 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {} }:
     }
   }
 
-  const handleImported = async (result: AudibleImportResult) => {
+  const handleImported = async (result: ImportItem) => {
     const title = selectedBook?.title
     const added = title ? `Added “${title}” to Hardcover from Audible` : 'Added to Hardcover from Audible'
     setToast(
@@ -93,7 +95,7 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {} }:
     <div>
       <header className="flex items-baseline justify-between mb-7 flex-wrap gap-2">
         <div className="flex items-baseline gap-2">
-          <h1 className="font-serif font-semibold text-2xl">Unmatched Shelf</h1>
+          <h2 className="font-serif font-semibold text-2xl">Not matched yet</h2>
           <span className="font-mono text-xs text-muted uppercase tracking-wide border border-line rounded-full px-2 py-0.5">
             manual match
           </span>

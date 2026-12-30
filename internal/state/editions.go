@@ -11,7 +11,7 @@ import (
 // EditionRecord is what the sync learned about a book's Hardcover edition
 // when it matched it: which edition to use, and whether Hardcover's
 // catalog links the audiobook to this Audible ASIN. Books that aren't
-// ASIN-linked are offered for Hardcover's Audible import on the Editions
+// ASIN-linked are offered for Hardcover's Audible import on the Needs you
 // page, which fills in the missing audiobook edition.
 type EditionRecord struct {
 	ASIN      string
@@ -26,10 +26,10 @@ type EditionRecord struct {
 	Title      string
 	Author     string
 	CoverURL   string
-	// Dismissed means the user hid the book from the Editions page.
+	// Dismissed means the user hid the book from the Needs you page.
 	Dismissed bool
 	// Imported means Hardcover's Audible import already ran for the book
-	// and succeeded, linked or not; the Editions page doesn't offer it
+	// and succeeded, linked or not; the Needs you page doesn't offer it
 	// again.
 	Imported  bool
 	UpdatedAt time.Time

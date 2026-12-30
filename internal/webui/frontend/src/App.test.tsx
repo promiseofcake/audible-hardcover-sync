@@ -127,12 +127,21 @@ describe('App navigation', () => {
     await user.click(screen.getByRole('button', { name: /save token/i }))
     await waitFor(() => expect(api.fetchStatus).toHaveBeenCalledTimes(2))
     expect(await screen.findByText(/@reader/)).toBeInTheDocument()
-    expect(screen.queryByText(/unmatched shelf/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/not matched yet/i)).not.toBeInTheDocument()
   })
 
-  it('opens on Matches when everything is connected', async () => {
+  it('opens on Needs you when everything is connected', async () => {
     vi.spyOn(api, 'fetchStatus').mockResolvedValue(connectedStatus)
     render(<App />)
-    expect(await screen.findByText(/unmatched shelf/i)).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Needs you' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Not matched yet' })).toBeInTheDocument()
+  })
+
+  it('opens Needs you from an old Matches or Editions link', async () => {
+    vi.spyOn(api, 'fetchStatus').mockResolvedValue(connectedStatus)
+    window.location.hash = '#editions'
+    render(<App />)
+    expect(await screen.findByRole('heading', { name: 'Needs you' })).toBeInTheDocument()
+    window.location.hash = ''
   })
 })

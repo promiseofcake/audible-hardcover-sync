@@ -11,7 +11,7 @@ interface AllCaughtUpProps {
   onSyncStarted: () => void
 }
 
-// AllCaughtUp is the Matches page when no book needs a manual match.
+// AllCaughtUp fills the Not matched yet section when no book needs a manual match.
 export default function AllCaughtUp({ status, onSyncStarted }: AllCaughtUpProps) {
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)

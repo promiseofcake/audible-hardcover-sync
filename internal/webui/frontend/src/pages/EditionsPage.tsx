@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { AudibleImportResult, MissingEdition } from '../types'
-import { dismissMissingEdition, fetchMissingEditions, hardcoverBookUrl } from '../api'
+import type { ImportItem, MissingEdition } from '../types'
+import { addAllMissing, dismissMissingEdition, fetchMissingEditions, hardcoverBookUrl } from '../api'
 import CoverThumb from '../components/CoverThumb'
 import AddFromAudible from '../components/AddFromAudible'
 import Toast from '../components/Toast'
 import { Button, Notice } from '../components/ui'
 
+interface EditionsPageProps {
+  // Bumped by the page when imports finished, to reload the list.
+  reloadKey?: number
+  // Called after Add all missing queued imports.
+  onQueued?: () => void
+}
+
 // EditionsPage lists synced books whose audiobook edition Hardcover is
 // missing, or hasn't linked to the Audible book, and offers Hardcover's
-// Audible import to fill it in.
-export default function EditionsPage() {
+// Audible import to fill it in, one book or all of them.
+export default function EditionsPage({ reloadKey = 0, onQueued }: EditionsPageProps) {
   const [books, setBooks] = useState<MissingEdition[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -26,9 +33,34 @@ export default function EditionsPage() {
 
   useEffect(() => {
     reload().finally(() => setLoading(false))
-  }, [reload])
+  }, [reload, reloadKey])
 
-  const handleAdded = async (book: MissingEdition, result: AudibleImportResult) => {
+  // Add all missing asks once before it queues anything.
+  const [confirmAll, setConfirmAll] = useState(false)
+  const [queueing, setQueueing] = useState(false)
+  const [queuedKey, setQueuedKey] = useState(0)
+  const addable = books.filter((b) => !b.importPending).length
+  const handleAddAll = async () => {
+    setQueueing(true)
+    setError(null)
+    try {
+      const res = await addAllMissing()
+      setConfirmAll(false)
+      setToast(
+        res.added === 0
+          ? 'Those audiobooks are already waiting to be added.'
+          : `Queued ${res.added} ${res.added === 1 ? 'audiobook' : 'audiobooks'} to add from Audible, one at a time.`,
+      )
+      setQueuedKey((k) => k + 1)
+      onQueued?.()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setQueueing(false)
+    }
+  }
+
+  const handleAdded = async (book: MissingEdition, result: ImportItem) => {
     setToast(
       result.linked === false
         ? `Added the audiobook of “${book.title}”, but Hardcover didn't link it to the Audible book.`
@@ -49,7 +81,30 @@ export default function EditionsPage() {
   return (
     <div>
       <header className="mb-6">
-        <h1 className="font-serif font-semibold text-2xl">Audiobook editions</h1>
+        <div className="flex items-baseline justify-between gap-3 flex-wrap">
+          <h2 className="font-serif font-semibold text-2xl">No audiobook on Hardcover</h2>
+          {addable > 1 && !confirmAll && (
+            <Button kind="secondary" onClick={() => setConfirmAll(true)}>
+              Add all missing ({addable})
+            </Button>
+          )}
+        </div>
+        {confirmAll && (
+          <div className="mt-3 bg-panel border border-line rounded-xl p-4 flex flex-col gap-3 items-start" role="dialog" aria-label="Add all missing">
+            <p className="text-sm">
+              This adds {addable} audiobooks to Hardcover's shared catalog from Audible, one at a time. You can stop
+              the rest at any point. Add them?
+            </p>
+            <div className="flex gap-2">
+              <Button busy={queueing} onClick={handleAddAll}>
+                Add {addable} audiobooks
+              </Button>
+              <Button kind="secondary" onClick={() => setConfirmAll(false)}>
+                Cancel
+              </Button>
+            </div>
+          </div>
+        )}
         <p className="text-sm text-muted mt-1 max-w-2xl">
           These books synced, but Hardcover has no audiobook edition linked to your Audible copy, so length and progress
           may come from another edition. Hardcover can add it from Audible, with the narrator, length and cover. That
@@ -90,7 +145,7 @@ export default function EditionsPage() {
                   asin={book.asin}
                   hardcoverBookId={book.hardcoverBookId}
                   label="Add from Audible"
-                  initiallyPending={book.importPending}
+                  refreshKey={queuedKey}
                   onAdded={(result) => handleAdded(book, result)}
                 />
                 {book.slug && (

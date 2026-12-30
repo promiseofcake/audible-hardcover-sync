@@ -1,4 +1,4 @@
-import type { AudibleImportResult, MissingEdition, UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
+import type { AddMissingResult, ImportItem, ImportQueue, MissingEdition, UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
 
 async function fetchOK(input: RequestInfo, init?: RequestInit): Promise<Response> {
   const res = await fetch(input, init)
@@ -43,20 +43,48 @@ export async function resolveMatch(asin: string, hardcoverBookId: number): Promi
   })
 }
 
-// importFromAudible asks Hardcover to import the Audible audiobook into its
-// catalog, onto hardcoverBookId when given. check only reads where an
-// earlier import stands.
-export async function importFromAudible(
-  asin: string,
-  hardcoverBookId?: number,
-  check = false,
-  operationId?: string,
-): Promise<AudibleImportResult> {
+// importFromAudible queues Hardcover's import of the Audible audiobook into
+// its catalog, onto hardcoverBookId when given. The queue runs one import
+// at a time; fetchQueuedImport follows it.
+export async function importFromAudible(asin: string, hardcoverBookId?: number): Promise<ImportItem> {
   return fetchJSON('/api/audible-import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ asin, hardcoverBookId, check, operationId }),
+    body: JSON.stringify({ asin, hardcoverBookId }),
   })
+}
+
+// fetchQueuedImport returns the book's import in the queue, null when it
+// has none.
+export async function fetchQueuedImport(asin: string): Promise<ImportItem | null> {
+  const res = await fetch(`/api/import-queue/${encodeURIComponent(asin)}`)
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return res.json() as Promise<ImportItem>
+}
+
+export function fetchImportQueue(): Promise<ImportQueue> {
+  return fetchJSON('/api/import-queue')
+}
+
+// addAllMissing queues an import for every book whose audiobook edition is
+// missing from Hardcover.
+export function addAllMissing(): Promise<AddMissingResult> {
+  return fetchJSON('/api/import-queue/add-missing', { method: 'POST' })
+}
+
+// cancelImports drops every import still waiting; the running one finishes.
+export async function cancelImports(): Promise<void> {
+  await fetchOK('/api/import-queue/cancel', { method: 'POST' })
+}
+
+export async function cancelImport(asin: string): Promise<void> {
+  await fetchOK(`/api/import-queue/${encodeURIComponent(asin)}/cancel`, { method: 'POST' })
+}
+
+// clearImports removes finished imports from the list.
+export async function clearImports(): Promise<void> {
+  await fetchOK('/api/import-queue/clear', { method: 'POST' })
 }
 
 export function fetchMissingEditions(): Promise<MissingEdition[]> {

@@ -372,7 +372,7 @@ func desiredStatus(item audible.LibraryItem) (status state.Status, statusID int,
 // resolveBookID returns a zero hardcover.BookMatch (with no error) when the
 // item cannot be matched and should be routed to the unmatched flow —
 // never an error in that case. Every match is recorded with its edition
-// (see state.EditionRecord), so later syncs reuse it and the Editions page
+// (see state.EditionRecord), so later syncs reuse it and the Needs you page
 // can offer Hardcover's Audible import for books whose audiobook edition
 // isn't linked to the ASIN.
 func resolveBookID(ctx context.Context, d Deps, item audible.LibraryItem, prior *state.BookState) (hardcover.BookMatch, error) {
@@ -485,7 +485,7 @@ const maxExtraSearches = 25
 
 // backfillEdition records the edition of an unchanged, already matched
 // book that has no record yet, or refreshes an old unlinked one, within
-// the sync's lookup budget, so the Editions page lists it. Errors other
+// the sync's lookup budget, so the Needs you page lists it. Errors other
 // than the quota running out are logged by resolveCached and dropped.
 func backfillEdition(ctx context.Context, d Deps, item audible.LibraryItem, bookID int64) error {
 	rec, err := d.Store.Edition(item.ASIN)

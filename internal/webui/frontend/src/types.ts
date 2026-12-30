@@ -84,15 +84,34 @@ export interface MissingEdition {
   importPending?: boolean
 }
 
-export interface AudibleImportResult {
+// ImportItem is one Add from Audible in the saved import queue, which
+// runs one import at a time.
+export interface ImportItem {
+  asin: string
+  title: string
+  author: string
   // 'elsewhere': Hardcover put the import on another book or a non-audio
   // edition; nothing was matched, and message says what happened.
-  status: 'added' | 'pending' | 'elsewhere'
+  status: 'queued' | 'running' | 'done' | 'elsewhere' | 'failed'
   message?: string
-  // Names a pending import; checks send it back.
-  operationId?: string
   hardcoverBookId?: number
   editionId?: number
   slug?: string
   linked?: boolean
+  // Place among the imports waiting, from 1.
+  position?: number
+}
+
+export interface ImportQueue {
+  items: ImportItem[]
+  queued: number
+  running: number
+  done: number
+  elsewhere: number
+  failed: number
+}
+
+export interface AddMissingResult {
+  added: number
+  alreadyQueued: number
 }

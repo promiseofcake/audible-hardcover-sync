@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/matches.png" alt="The Matches page: unmatched audiobooks on the left, Hardcover search results with a highlighted best match on the right" width="860">
+  <img src="assets/screenshots/matches.png" alt="The Needs you page: unmatched audiobooks on the left, Hardcover search results with a highlighted best match on the right" width="860">
 </p>
 
 ## Features
@@ -29,12 +29,14 @@
   their status, rating and dates; only listening progress moves forward.
   Want to Read is the exception: start the audiobook and it moves to
   Currently Reading.
-- **Matches it can't make alone wait for you.** The web UI suggests the
-  likeliest Hardcover book; confirm it in one tap, on desktop or phone.
+- **Clean matches sync on their own; the rest wait for you.** Each sync
+  updates books that match cleanly without asking. Anything it can't
+  settle goes to **Needs you**, where the web UI suggests the likeliest
+  Hardcover book; confirm it in one tap, on desktop or phone.
 - **Missing audiobooks can be added from Audible.** When Hardcover has no
   audiobook edition for a book, or hasn't linked it to your Audible copy,
   one tap has Hardcover import it from Audible as an edition of that book.
-  A book that isn't on Hardcover at all can be added from Matches. See
+  A book that isn't on Hardcover at all can be added from Needs you. See
   [Adding from Audible](#adding-from-audible).
 - **Choose which books sync.** On a shared Audible account, other
   people's books don't have to land on your shelves. Sync everything, skip
@@ -52,7 +54,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
-  <img src="assets/how-it-works-light.svg" alt="Audible feeds audible-hardcover-sync, which writes to Hardcover after an ISBN/ASIN or fuzzy title and author match; books without a confident match go to the Matches page for you to confirm, with optional notifications">
+  <img src="assets/how-it-works-light.svg" alt="Audible feeds audible-hardcover-sync, which writes to Hardcover after an ISBN/ASIN or fuzzy title and author match; books without a confident match go to the Needs you page for you to confirm, with optional notifications">
 </picture>
 
 Audible has no public API, so this uses a vendored, extended fork of the
@@ -116,7 +118,7 @@ another device on your network, change `127.0.0.1:8080:8080` in
 >
 > The first sync of a large library takes a while: Hardcover's free API
 > allows about 60 requests a minute, and the tool paces itself to that.
-> Afterwards, check **Matches** for books it couldn't place, and add a
+> Afterwards, check **Needs you** for books it couldn't place, and add a
 > **Notifications** service to hear about new ones. Sharing an Audible
 > account? Pick **Which books to sync** under Preferences before the first
 > sync (see [Review](#review)).
@@ -128,7 +130,7 @@ another device on your network, change `127.0.0.1:8080:8080` in
 <table>
   <tr>
     <td width="62%"><img src="assets/screenshots/setup.png" alt="Setup page: Audible and Hardcover connected, last sync results and preferences"></td>
-    <td width="38%"><img src="assets/screenshots/phone-matches.png" alt="Matches page on a phone"></td>
+    <td width="38%"><img src="assets/screenshots/phone-matches.png" alt="Needs you page on a phone"></td>
   </tr>
   <tr>
     <td><img src="assets/screenshots/notifications.png" alt="Notifications page with two services and a form to add another"></td>
@@ -258,6 +260,13 @@ Preferences → Which books to sync**:
 | Confirm shared books (default) | sync | wait on the Review page |
 | Confirm every book | wait on the Review page | wait on the Review page |
 
+Under **Confirm every book**, a book whose match is clean doesn't wait: it
+syncs like any other. Clean means Hardcover has an audiobook edition of it
+found by its ASIN, its Audible link or its ISBN, or by a Strict title and
+author match (0.95), or on the book you matched it to yourself. Up to 25
+waiting books are looked up per sync. Shared books always wait under the
+two Confirm modes.
+
 Audible marks books shared from another account, but not whose they are,
 so "shared" means any book shared into yours. Upgrading switches to
 **Confirm shared books**: only new shared books wait. Changing the mode
@@ -268,7 +277,7 @@ The **Review** page has three lists: **Waiting**, **Synced** and **Not
 wanted**, with title search and select-all for bulk choices.
 
 - **Sync** sends the book through the normal sync on the next run. If it
-  can't be matched, it goes to Matches as usual.
+  can't be matched, it goes to Needs you as usual.
 - **Not wanted** keeps a book out of Hardcover for good. It's hidden from
   Waiting and from every message, and you can change it back from the Not
   wanted list.
@@ -299,19 +308,21 @@ Hardcover's catalog is edited by its users, and many audiobooks are
 missing, or are there without the Audible ASIN that would let the sync
 match them exactly. Hardcover can import an audiobook from Audible
 itself, with its title, narrators, length and cover, and the web UI
-offers that import in two places. Nothing is added unless you press the
-button: the import changes Hardcover's shared catalog, not just your
-library.
+offers that import on the **Needs you** page. Nothing is added unless you
+press a button: the import changes Hardcover's shared catalog, not just
+your library.
 
-- **Editions** lists synced books whose audiobook edition is missing on
+- **No audiobook on Hardcover** lists synced books whose audiobook edition is missing on
   Hardcover, or isn't linked to your Audible copy. Books synced before this
   version are checked a few at a time, 10 per sync, and books still
   missing one are checked again weekly, since anyone can add it. **Add from Audible**
   imports the audiobook as an edition of the book it's matched to, next to
   its ebook and print editions. **View on Hardcover** opens the book, where
   you can report anything else that's wrong (authors, duplicates) for a
-  librarian to fix. **Dismiss** hides a book from the list.
-- **Matches** offers **Add to Hardcover from Audible** under the search
+  librarian to fix. **Dismiss** hides a book from the list. **Add all
+  missing** queues every book on the list at once, after asking, leaving
+  out Not wanted books and imports that are waiting or landed elsewhere.
+- **Not matched yet** offers **Add to Hardcover from Audible** under the search
   results for a book that isn't on Hardcover. If Hardcover has exactly one
   book with the same title and author, the audiobook is added to that book
   instead of as a new one. A subtitle like "A Novel" doesn't count as a
@@ -319,11 +330,19 @@ library.
   author for is never attached automatically. The book is matched to the
   result and syncs on the next run.
 
-The server always chooses which Hardcover book the audiobook is added to,
-and never imports one book twice at once. An import that takes a while
-shows **Check again**, which reads its status without importing again,
-against the same book, even after a reload. No sync runs during an
-import. Each book is imported once and then leaves Editions, even if Hardcover reuses an existing edition without linking it
+Every Add goes into an import queue saved on the server, and one import
+runs at a time, in order. The page shows how far the queue has got, which
+book is being added, and any that failed or landed on another book, with
+**Stop the rest** and **Clear finished**. A sync only delays the queue;
+no sync runs during an import, and an import never gives up waiting for
+one. The queue carries on after a restart: an import that was running is
+only checked, never sent twice. An import Hardcover is still fetching is
+checked again every 30 seconds, and one that couldn't reach Hardcover is
+tried up to 5 times. The server always chooses which Hardcover book the
+audiobook is added to, and an import is skipped if the book's match
+changed after it was queued. Marking a book Not wanted, or dismissing it,
+drops its waiting import.
+Each book is imported once and then leaves the list, even if Hardcover reuses an existing edition without linking it
 to the ASIN; the match is still saved, and **View on Hardcover** is where
 to report the missing link. Your Hardcover entry for a book keeps its
 current edition, except a Want to Read entry, which moves to the linked

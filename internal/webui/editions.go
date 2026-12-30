@@ -338,7 +338,7 @@ func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (i
 			pending = nil
 		}
 	case req.HardcoverBookID != nil:
-		return 0, fail(http.StatusBadRequest, "pick this book's match on Matches first, or add it without choosing a book")
+		return 0, fail(http.StatusBadRequest, "pick this book's match on Needs you first, or add it without choosing a book")
 	case pending != nil:
 		target = pending.BookID // the book the import started with, or none
 	default:
@@ -455,7 +455,7 @@ func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (i
 		Slug: res.Slug, Title: bs.Title, Author: bs.Author, CoverURL: bs.CoverURL,
 	})
 	if errors.Is(err, state.ErrMatchChanged) {
-		return 0, fail(http.StatusConflict, "Hardcover added the audiobook, but this book's match changed meanwhile, so it wasn't saved: check Matches")
+		return 0, fail(http.StatusConflict, "Hardcover added the audiobook, but this book's match changed meanwhile, so it wasn't saved: check Needs you")
 	}
 	if err != nil {
 		return 0, fail(http.StatusInternalServerError, "%v", err)

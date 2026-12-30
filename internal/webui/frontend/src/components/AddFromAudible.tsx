@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import type { AudibleImportResult } from '../types'
-import { hardcoverBookUrl, importFromAudible } from '../api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ImportItem } from '../types'
+import { cancelImport, fetchQueuedImport, hardcoverBookUrl, importFromAudible } from '../api'
 import { Button } from './ui'
 
 interface AddFromAudibleProps {
@@ -9,94 +9,149 @@ interface AddFromAudibleProps {
   // Hardcover finds the book or creates it.
   hardcoverBookId?: number
   label: string
-  // True when the server says an import is already pending, after a reload.
-  initiallyPending?: boolean
-  onAdded: (result: AudibleImportResult) => void
+  // Called once when this book's import finishes and the audiobook is on
+  // Hardcover.
+  onAdded: (result: ImportItem) => void
+  // Bumped by the page when it queued imports itself (Add all missing), so
+  // this row picks up its place in the queue.
+  refreshKey?: number
 }
 
-const autoPollMs = 5000
-const autoPollLimit = 60
+const pollMs = 4000
 
-// AddFromAudible runs Hardcover's own Audible import for one book, which
+// AddFromAudible queues Hardcover's own Audible import for one book, which
 // adds the audiobook edition, with Audible's narrator, length and cover, to
-// Hardcover's shared catalog. It only runs when the user presses it.
-export default function AddFromAudible({ asin, hardcoverBookId, label, initiallyPending = false, onAdded }: AddFromAudibleProps) {
+// Hardcover's shared catalog. It only runs when the user presses it. The
+// queue is saved on the server and runs one import at a time, so the row
+// shows where the book stands, also after a reload.
+export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded, refreshKey = 0 }: AddFromAudibleProps) {
   const [busy, setBusy] = useState(false)
-  // The server keeps a pending import and the book it started with, so
-  // Check again needs nothing from here and survives a reload.
-  const [pending, setPending] = useState(initiallyPending)
+  const [item, setItem] = useState<ImportItem | null>(null)
   const [error, setError] = useState<string | null>(null)
-  // Where Hardcover put an import that didn't become this audiobook.
-  const [elsewhere, setElsewhere] = useState<AudibleImportResult | null>(null)
+  // Only an import this row saw waiting or running reports onAdded, so an
+  // old finished entry doesn't fire it again on a reload.
+  const watching = useRef(false)
+  // Bumped by each press, so a slower read from before it doesn't undo it.
+  const pressed = useRef(0)
+  const onAddedRef = useRef(onAdded)
+  useEffect(() => {
+    onAddedRef.current = onAdded
+  }, [onAdded])
 
-  const [polls, setPolls] = useState(0)
-  // The pending import this page started, so checks collect its outcome.
-  const [operationId, setOperationId] = useState<string | undefined>(undefined)
+  const follow = useCallback((next: ImportItem | null) => {
+    setItem(next)
+    if (next === null) return
+    if (next.status === 'queued' || next.status === 'running') {
+      watching.current = true
+    } else if (watching.current) {
+      watching.current = false
+      if (next.status === 'done') onAddedRef.current(next)
+    }
+  }, [])
 
-  const run = async (check: boolean) => {
+  useEffect(() => {
+    let cancelled = false
+    const at = pressed.current
+    fetchQueuedImport(asin)
+      .then((it) => {
+        if (!cancelled && at === pressed.current) follow(it)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [asin, refreshKey, follow])
+
+  const active = item?.status === 'queued' || item?.status === 'running'
+  useEffect(() => {
+    if (!active) return
+    const timer = setInterval(() => {
+      const at = pressed.current
+      fetchQueuedImport(asin)
+        .then((it) => {
+          if (at === pressed.current) follow(it)
+        })
+        .catch(() => {})
+    }, pollMs)
+    return () => clearInterval(timer)
+  }, [active, asin, follow])
+
+  const add = async () => {
+    pressed.current++
     setBusy(true)
     setError(null)
     try {
-      const result = await importFromAudible(asin, hardcoverBookId, check, check ? operationId : undefined)
-      if (result.status === 'pending') {
-        setPending(true)
-        if (result.operationId) setOperationId(result.operationId)
-        setPolls((n) => n + 1)
-      } else if (result.status === 'elsewhere') {
-        setPending(false)
-        setElsewhere(result)
-      } else {
-        setElsewhere(null)
-        setPending(false)
-        onAdded(result)
-      }
+      follow(await importFromAudible(asin, hardcoverBookId))
     } catch (err) {
-      // A failed import or check ends the wait: the server keeps any
-      // import that may still be running, so pressing Add again only
-      // checks it and never imports twice.
-      setPending(false)
-      setOperationId(undefined)
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
   }
 
-  // While the import is pending, check on it every few seconds for about
-  // five minutes, so its outcome shows without pressing Check again.
-  useEffect(() => {
-    if (!pending || busy || error !== null || polls === 0 || polls > autoPollLimit) return
-    const timer = setTimeout(() => run(true), autoPollMs)
-    return () => clearTimeout(timer)
-    // run is recreated each render; polls drives the next check.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending, busy, error, polls])
+  const cancel = async () => {
+    pressed.current++
+    setBusy(true)
+    setError(null)
+    try {
+      await cancelImport(asin)
+      watching.current = false
+      setItem(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      fetchQueuedImport(asin)
+        .then(follow)
+        .catch(() => {})
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  let waiting = 'Waiting to be added from Audible'
+  if (item?.position) waiting += ` (#${item.position} in line)`
+  if (item?.message) waiting = item.message
 
   return (
     <div className="flex flex-col gap-2 items-start">
-      {pending ? (
+      {item?.status === 'queued' && (
         <>
           <p className="text-sm text-muted" role="status">
-            Hardcover is still importing it from Audible. Check again in a minute.
+            {waiting}.
           </p>
-          <Button kind="secondary" busy={busy} onClick={() => run(true)}>
-            Check again
+          <Button kind="secondary" busy={busy} onClick={cancel}>
+            Don't add
           </Button>
         </>
-      ) : (
-        <Button kind="secondary" busy={busy} onClick={() => run(false)}>
-          {label}
+      )}
+      {item?.status === 'running' && (
+        <p className="text-sm text-muted" role="status">
+          {item.message ? `Adding it from Audible. ${item.message}.` : 'Adding it from Audible…'}
+        </p>
+      )}
+      {item?.status === 'done' && (
+        <p className="text-sm text-pine" role="status">
+          {item.linked === false ? "Added to Hardcover, but Hardcover didn't link it to the Audible book." : 'Added to Hardcover.'}
+        </p>
+      )}
+      {!active && item?.status !== 'done' && (
+        <Button kind="secondary" busy={busy} onClick={add}>
+          {item?.status === 'elsewhere' ? 'Check again' : item?.status === 'failed' ? 'Try again' : label}
         </Button>
       )}
-      {elsewhere !== null && (
+      {item?.status === 'elsewhere' && (
         <div role="alert" className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy flex flex-col gap-1">
-          <p>{elsewhere.message}</p>
-          {elsewhere.slug && (
-            <a className="underline" href={hardcoverBookUrl(elsewhere.slug)} target="_blank" rel="noreferrer">
+          <p>{item.message}</p>
+          {item.slug && (
+            <a className="underline" href={hardcoverBookUrl(item.slug)} target="_blank" rel="noreferrer">
               Open the book it landed on ↗
             </a>
           )}
         </div>
+      )}
+      {item?.status === 'failed' && item.message && (
+        <p role="alert" className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">
+          {item.message}
+        </p>
       )}
       {error !== null && (
         <p role="alert" className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">
