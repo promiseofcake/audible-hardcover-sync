@@ -278,3 +278,27 @@ func (c *Client) deleteByID(ctx context.Context, mutation string, id int64) erro
 	}
 	return nil
 }
+
+// UserBookIDForBook returns the id of the user's own library entry for
+// bookID, ok false when the book isn't in their library. It only reads.
+func (c *Client) UserBookIDForBook(ctx context.Context, bookID int64) (int64, bool, error) {
+	userID, err := c.userIDCached(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("resolve hardcover user id: %w", err)
+	}
+	var out struct {
+		UserBooks []struct {
+			ID int64 `json:"id"`
+		} `json:"user_books"`
+	}
+	query := `query UserBookForBook($userID: Int!, $bookID: Int!) {
+		user_books(where: {user_id: {_eq: $userID}, book_id: {_eq: $bookID}}, limit: 1) { id }
+	}`
+	if err := c.do(ctx, query, map[string]any{"userID": userID, "bookID": bookID}, &out); err != nil {
+		return 0, false, fmt.Errorf("find library entry for book %d: %w", bookID, err)
+	}
+	if len(out.UserBooks) == 0 {
+		return 0, false, nil
+	}
+	return out.UserBooks[0].ID, true, nil
+}

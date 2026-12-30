@@ -67,6 +67,9 @@ export interface ReviewItem {
 export interface RemovePreview {
   deletes: string[]
   alsoDeletes: string[]
+  // The sync didn't add this entry (it was already on the shelf, or synced
+  // before the app logged its writes), so Remove deletes the user's own.
+  unlogged?: boolean
 }
 
 export interface MissingEdition {

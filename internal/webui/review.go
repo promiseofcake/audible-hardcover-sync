@@ -111,6 +111,9 @@ func (s *Server) handleReviewDecision(w http.ResponseWriter, r *http.Request) {
 type removePreviewDTO struct {
 	Deletes     []string `json:"deletes"`
 	AlsoDeletes []string `json:"alsoDeletes"`
+	// Unlogged: the sync didn't add this entry, so Remove deletes the
+	// user's own entry.
+	Unlogged bool `json:"unlogged"`
 }
 
 // removeStatus maps a Remove error to an HTTP status.
@@ -135,7 +138,7 @@ func (s *Server) handleRemovePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, removeStatus(err), err)
 		return
 	}
-	dto := removePreviewDTO{Deletes: p.Deletes, AlsoDeletes: p.AlsoDeletes}
+	dto := removePreviewDTO{Deletes: p.Deletes, AlsoDeletes: p.AlsoDeletes, Unlogged: p.Unlogged}
 	if dto.Deletes == nil {
 		dto.Deletes = []string{}
 	}

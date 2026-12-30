@@ -165,6 +165,7 @@ func TestHiddenFromMatches_UnseenBook(t *testing.T) {
 // fakeRemover records Remove's Hardcover calls in order.
 type fakeRemover struct {
 	details map[int64]*hardcover.UserBookDetails
+	entries map[int64]int64 // book id → the user's library entry
 	failOn  string
 	calls   []string
 }
@@ -191,6 +192,11 @@ func (f *fakeRemover) UpdateUserBookStatus(_ context.Context, id int64, statusID
 		call += " edition " + itoa(*editionID)
 	}
 	return hardcover.Entry{}, f.step(call)
+}
+
+func (f *fakeRemover) UserBookIDForBook(_ context.Context, bookID int64) (int64, bool, error) {
+	id, ok := f.entries[bookID]
+	return id, ok, nil
 }
 
 func (f *fakeRemover) ClearReadFinishDate(_ context.Context, id int64) error {
@@ -406,5 +412,58 @@ func TestRemove_PromotedPartialFailureRetries(t *testing.T) {
 	rb, _ := a.store.ReviewBook("B1")
 	if has || rb.Decision != state.DecisionNotWanted {
 		t.Errorf("actions kept=%v decision=%q, want cleared and not_wanted", has, rb.Decision)
+	}
+}
+
+func TestRemove_UnloggedSyncedBookDeletesTheLibraryEntry(t *testing.T) {
+	// A book the sync matched but logged no write for (already on the
+	// shelf, or synced before the log existed) can still be removed: the
+	// user's whole entry goes, and the preview says so.
+	a := newTestApp(t, nil)
+	book := int64(77)
+	a.store.SeeReviewBook(state.ReviewBook{ASIN: "B9", Title: "Dune", FirstSeen: time.Now()})
+	a.store.SetDecision([]string{"B9"}, state.DecisionSync)
+	a.store.Upsert(state.BookState{ASIN: "B9", Title: "Dune", Status: state.StatusFinished, HardcoverBookID: &book})
+	rating := 4.5
+	f := &fakeRemover{
+		entries: map[int64]int64{77: 300},
+		details: map[int64]*hardcover.UserBookDetails{300: {Rating: &rating, HasReview: true, ReadIDs: []int64{1, 2}}},
+	}
+	a.removeHC = f
+
+	items, err := a.ReviewBooks("synced", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || !items[0].CanRemove {
+		t.Fatalf("items = %+v, want B9 removable", items)
+	}
+	p, err := a.PreviewRemove(context.Background(), "B9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"your 4.5-star rating", "your review", "its 2 reads, with their dates"}
+	if !p.Unlogged || !reflect.DeepEqual(p.AlsoDeletes, want) {
+		t.Errorf("preview = %+v, want unlogged with %v", p, want)
+	}
+	if err := a.Remove(context.Background(), "B9"); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.calls, []string{"delete entry 300"}) {
+		t.Errorf("calls = %v", f.calls)
+	}
+	rb, _ := a.store.ReviewBook("B9")
+	if rb.Decision != state.DecisionNotWanted {
+		t.Errorf("decision = %q, want not_wanted", rb.Decision)
+	}
+}
+
+func TestRemove_UnloggedBookNotInTheLibrary(t *testing.T) {
+	a := newTestApp(t, nil)
+	book := int64(77)
+	a.store.Upsert(state.BookState{ASIN: "B9", HardcoverBookID: &book})
+	a.removeHC = &fakeRemover{}
+	if err := a.Remove(context.Background(), "B9"); !errors.Is(err, ErrNothingToRemove) {
+		t.Errorf("Remove() = %v, want ErrNothingToRemove", err)
 	}
 }

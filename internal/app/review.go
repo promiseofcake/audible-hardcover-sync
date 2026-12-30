@@ -62,6 +62,15 @@ func (a *App) ReviewBooks(filter, q string) ([]ReviewItem, error) {
 		if err != nil {
 			return nil, err
 		}
+		if !can {
+			// A synced book with no logged write can still be removed:
+			// that deletes the user's whole library entry.
+			if _, err := a.syncedBookID(b.ASIN); err == nil {
+				can = true
+			} else if !errors.Is(err, ErrNothingToRemove) {
+				return nil, err
+			}
+		}
 		items = append(items, ReviewItem{
 			ASIN: b.ASIN, Title: b.Title, Author: b.Author, CoverURL: b.CoverURL,
 			Shared: b.Shared, Status: b.Status, PercentComplete: b.PercentComplete,
@@ -138,6 +147,7 @@ type hardcoverRemover interface {
 	DeleteRead(ctx context.Context, readID int64) error
 	UpdateUserBookStatus(ctx context.Context, userBookID int64, statusID int, rating *int, userDate *time.Time, editionID *int64) (hardcover.Entry, error)
 	ClearReadFinishDate(ctx context.Context, readID int64) error
+	UserBookIDForBook(ctx context.Context, bookID int64) (int64, bool, error)
 }
 
 func (a *App) remover() (hardcoverRemover, error) {
@@ -157,6 +167,40 @@ func (a *App) remover() (hardcoverRemover, error) {
 type RemovePreview struct {
 	Deletes     []string
 	AlsoDeletes []string
+	// Unlogged is true when the sync logged no write for the book, so
+	// Remove deletes the user's whole library entry, which the sync may
+	// not have made.
+	Unlogged bool
+}
+
+// syncedBookID returns the Hardcover book asin is synced to, for a book
+// with no logged writes, or ErrNothingToRemove.
+func (a *App) syncedBookID(asin string) (int64, error) {
+	bs, err := a.store.Get(asin)
+	if err != nil {
+		return 0, err
+	}
+	if bs == nil || bs.Unmatched || bs.HardcoverBookID == nil {
+		return 0, ErrNothingToRemove
+	}
+	return *bs.HardcoverBookID, nil
+}
+
+// libraryEntry finds the user's own library entry for the book asin is
+// synced to, for Remove on a book the sync logged no write for.
+func (a *App) libraryEntry(ctx context.Context, hc hardcoverRemover, asin string) (int64, error) {
+	bookID, err := a.syncedBookID(asin)
+	if err != nil {
+		return 0, err
+	}
+	id, ok, err := hc.UserBookIDForBook(ctx, bookID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, ErrNothingToRemove
+	}
+	return id, nil
 }
 
 // actionsFor returns the logged writes for asin, or ErrNothingToRemove.
@@ -174,6 +218,9 @@ func (a *App) actionsFor(asin string) ([]state.SyncAction, error) {
 // PreviewRemove describes what Remove(asin) would delete.
 func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, error) {
 	acts, err := a.actionsFor(asin)
+	if errors.Is(err, ErrNothingToRemove) {
+		return a.previewUnlogged(ctx, asin)
+	}
 	if err != nil {
 		return RemovePreview{}, err
 	}
@@ -247,21 +294,61 @@ func userData(acts []state.SyncAction, d *hardcover.UserBookDetails) []string {
 	return out
 }
 
+// previewUnlogged describes Remove for a synced book the sync logged no
+// write for: the whole library entry goes, with everything on it.
+func (a *App) previewUnlogged(ctx context.Context, asin string) (RemovePreview, error) {
+	hc, err := a.remover()
+	if err != nil {
+		return RemovePreview{}, err
+	}
+	id, err := a.libraryEntry(ctx, hc, asin)
+	if err != nil {
+		return RemovePreview{}, err
+	}
+	d, err := hc.UserBookDetails(ctx, id)
+	if err != nil {
+		return RemovePreview{}, err
+	}
+	if d == nil {
+		return RemovePreview{}, ErrNothingToRemove
+	}
+	p := RemovePreview{Deletes: []string{"the book from your Hardcover library"}, AlsoDeletes: []string{}, Unlogged: true}
+	if d.Rating != nil {
+		p.AlsoDeletes = append(p.AlsoDeletes, fmt.Sprintf("your %s-star rating", strconv.FormatFloat(*d.Rating, 'f', -1, 64)))
+	}
+	if d.HasReview {
+		p.AlsoDeletes = append(p.AlsoDeletes, "your review")
+	}
+	if d.HasNotes {
+		p.AlsoDeletes = append(p.AlsoDeletes, "your private notes")
+	}
+	switch n := len(d.ReadIDs); {
+	case n == 1:
+		p.AlsoDeletes = append(p.AlsoDeletes, "its read, with its dates")
+	case n > 1:
+		p.AlsoDeletes = append(p.AlsoDeletes, fmt.Sprintf("its %d reads, with their dates", n))
+	}
+	return p, nil
+}
+
 // Remove undoes the sync's logged Hardcover writes for asin, newest first,
 // then forgets them and the book's sync state and marks it Not wanted so
-// the next sync leaves it alone. When a sync is running, it waits for it
-// to finish first. Rows already gone on Hardcover count as removed. A Hardcover
+// the next sync leaves it alone. When a sync is running, it waits up to
+// 20s for it to finish first. Rows already gone on Hardcover count as removed. A Hardcover
 // error stops the walk and keeps the log and decision, so Remove can be
 // retried.
 func (a *App) Remove(ctx context.Context, asin string) error {
-	// A running sync may write this book's entry, so wait for it to end
-	// rather than racing it or refusing.
-	if err := a.waitForSync(ctx); err != nil {
+	// A running sync may write this book's entry, so wait a little for it
+	// to end rather than racing it; the web request can't wait long.
+	if err := a.waitForSyncUpTo(ctx, maxRequestSyncWait); err != nil {
 		return err
 	}
 	defer a.running.Unlock()
 
 	acts, err := a.actionsFor(asin)
+	if errors.Is(err, ErrNothingToRemove) {
+		return a.removeUnlogged(ctx, asin)
+	}
 	if err != nil {
 		return err
 	}
@@ -279,6 +366,27 @@ func (a *App) Remove(ctx context.Context, asin string) error {
 	}
 	// Without its sync state the book counts as new, so turning it back
 	// to Sync adds it again instead of looking unchanged.
+	if err := a.store.Forget(asin); err != nil {
+		return err
+	}
+	return a.store.SetDecision([]string{asin}, state.DecisionNotWanted)
+}
+
+// removeUnlogged deletes the user's library entry for a synced book the
+// sync logged no write for, then forgets the book and marks it Not wanted.
+// The caller holds the sync lock.
+func (a *App) removeUnlogged(ctx context.Context, asin string) error {
+	hc, err := a.remover()
+	if err != nil {
+		return err
+	}
+	id, err := a.libraryEntry(ctx, hc, asin)
+	if err != nil {
+		return err
+	}
+	if err := hc.DeleteUserBook(ctx, id); err != nil {
+		return fmt.Errorf("remove %q from Hardcover: %w", asin, err)
+	}
 	if err := a.store.Forget(asin); err != nil {
 		return err
 	}

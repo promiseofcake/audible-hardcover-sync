@@ -296,3 +296,24 @@ func TestClient_NullUserBookReads(t *testing.T) {
 		t.Errorf("UpdateUserBookStatus() = %+v, %v; want %+v", e, err, want)
 	}
 }
+
+func TestClient_UserBookIDForBook(t *testing.T) {
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		if strings.Contains(query, "me") && !strings.Contains(query, "user_books(") {
+			return map[string]any{"me": []map[string]any{{"id": 42, "username": "reader"}}}, nil
+		}
+		if vars["userID"] != float64(42) {
+			t.Errorf("userID = %v, want the token's own user", vars["userID"])
+		}
+		if vars["bookID"] == float64(77) {
+			return map[string]any{"user_books": []map[string]any{{"id": 300}}}, nil
+		}
+		return map[string]any{"user_books": []map[string]any{}}, nil
+	})
+	if id, ok, err := c.UserBookIDForBook(context.Background(), 77); err != nil || !ok || id != 300 {
+		t.Errorf("UserBookIDForBook(77) = %d, %v, %v; want 300", id, ok, err)
+	}
+	if _, ok, err := c.UserBookIDForBook(context.Background(), 78); err != nil || ok {
+		t.Errorf("UserBookIDForBook(78) = %v, %v; want not found", ok, err)
+	}
+}

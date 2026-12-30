@@ -198,10 +198,18 @@ var maxSyncWait = 3 * time.Minute
 // instead of failing at once. It returns ErrSyncRunning if the sync is
 // still running after maxSyncWait, or ctx's error if ctx ends first.
 func (a *App) waitForSync(ctx context.Context) error {
+	return a.waitForSyncUpTo(ctx, maxSyncWait)
+}
+
+// maxRequestSyncWait bounds the wait for a write that answers a web
+// request directly, which a reverse proxy would time out on.
+var maxRequestSyncWait = 20 * time.Second
+
+func (a *App) waitForSyncUpTo(ctx context.Context, limit time.Duration) error {
 	if a.running.TryLock() {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, maxSyncWait)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
