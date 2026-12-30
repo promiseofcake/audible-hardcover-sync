@@ -134,3 +134,42 @@ export interface CancelImportsResult {
   // Imports already sent to Hardcover, or running, which finish.
   carryOn: number
 }
+
+// EditionFix is a book whose Hardcover entry isn't on the audiobook edition
+// linked to the Audible copy, or one Fix editions moved.
+export interface EditionFix {
+  asin: string
+  title: string
+  author: string
+  userBookId: number
+  // The entry's edition (null: none), and whether it is an audiobook too.
+  fromEditionId: number | null
+  fromAudiobook?: boolean
+  toEditionId: number
+  // created says the app added the entry; false means it was on the shelf before.
+  created: boolean
+  slug?: string
+  status?: 'queued' | 'running' | 'done' | 'skipped' | 'failed' | 'restored'
+  message?: string
+}
+
+export interface EditionFixPreview {
+  books: EditionFix[]
+  // Books from entries that were on the shelf before the app, left out.
+  ownHidden: number
+}
+
+export interface EditionFixes {
+  items: EditionFix[]
+  queued: number
+  running: number
+  done: number
+  skipped: number
+  failed: number
+  restored: number
+}
+
+export interface EditionFixResult {
+  added: number
+  skipped: number
+}

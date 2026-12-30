@@ -167,6 +167,8 @@ type fakeRemover struct {
 	details map[int64]*hardcover.UserBookDetails
 	failOn  string
 	calls   []string
+	// entryEditions answers EntryEditions by entry id.
+	entryEditions map[int64]fakeEntryEditions
 }
 
 func (f *fakeRemover) step(s string) error {
@@ -206,6 +208,26 @@ func confirmRemove(t *testing.T, a *App, asin string) error {
 
 func (f *fakeRemover) ClearReadFinishDate(_ context.Context, id int64) error {
 	return f.step("clear date " + itoa(id))
+}
+
+func (f *fakeRemover) EntryEditions(_ context.Context, id int64) (*int64, []hardcover.ReadEdition, bool, error) {
+	if f.entryEditions == nil {
+		return nil, nil, false, nil
+	}
+	e := f.entryEditions[id]
+	return e.edition, e.reads, e.found, nil
+}
+func (f *fakeRemover) SetEntryEdition(_ context.Context, id, edition int64) error {
+	return f.step("entry " + itoa(id) + " edition " + itoa(edition))
+}
+func (f *fakeRemover) SetReadEdition(_ context.Context, id, edition int64) error {
+	return f.step("read " + itoa(id) + " edition " + itoa(edition))
+}
+
+type fakeEntryEditions struct {
+	edition *int64
+	reads   []hardcover.ReadEdition
+	found   bool
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
@@ -501,5 +523,51 @@ func TestRemove_NoLoggedWrites(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Errorf("calls = %v, want none", f.calls)
+	}
+}
+
+func TestRemove_PutsBackAnEditionFix(t *testing.T) {
+	a := newTestApp(t, nil)
+	f := &fakeRemover{
+		details: map[int64]*hardcover.UserBookDetails{200: {EditionID: ptrInt64(10)}},
+		entryEditions: map[int64]fakeEntryEditions{200: {
+			edition: ptrInt64(10), found: true,
+			reads: []hardcover.ReadEdition{{ID: 5, EditionID: ptrInt64(10)}, {ID: 6, EditionID: ptrInt64(10)}},
+		}},
+	}
+	a.removeHC = f
+	seedActions(t, a,
+		state.SyncAction{Kind: state.ActionPromoted, UserBookID: 200, PrevStatusID: hardcover.StatusWantToRead},
+		state.SyncAction{Kind: state.ActionEditionFixed, UserBookID: 200, PrevEditionID: 7, SetEditionID: 10, CreatedReadIDs: []int64{5}})
+	p, err := a.PreviewRemove(context.Background(), "B1")
+	if err != nil || len(p.Deletes) != 2 {
+		t.Fatalf("preview = %+v, %v; want the edition change listed", p, err)
+	}
+	if err := a.Remove(context.Background(), "B1", p.Token); err != nil {
+		t.Fatal(err)
+	}
+	// Newest first: the edition and the read it moved go back, read 6 (the
+	// user's own) stays, then the promotion is undone.
+	want := []string{"entry 200 edition 7", "read 5 edition 7", "status 200 1"}
+	if !reflect.DeepEqual(f.calls, want) {
+		t.Errorf("calls = %v, want %v", f.calls, want)
+	}
+}
+
+func TestRemove_EditionFixTheUserChangedSinceIsKept(t *testing.T) {
+	a := newTestApp(t, nil)
+	f := &fakeRemover{
+		details:       map[int64]*hardcover.UserBookDetails{200: {}},
+		entryEditions: map[int64]fakeEntryEditions{200: {edition: ptrInt64(12), found: true}},
+	}
+	a.removeHC = f
+	seedActions(t, a,
+		state.SyncAction{Kind: state.ActionInserted, UserBookID: 200},
+		state.SyncAction{Kind: state.ActionEditionFixed, UserBookID: 200, PrevEditionID: 7, SetEditionID: 10})
+	if err := confirmRemove(t, a, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"delete entry 200"}; !reflect.DeepEqual(f.calls, want) {
+		t.Errorf("calls = %v, want %v", f.calls, want)
 	}
 }

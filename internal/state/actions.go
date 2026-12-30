@@ -14,6 +14,9 @@ const (
 	ActionInserted    ActionKind = "inserted"     // added the book to the library
 	ActionPromoted    ActionKind = "promoted"     // moved an existing book to a new status
 	ActionReadStarted ActionKind = "read_started" // started a re-listen read
+	// ActionEditionFixed moved the entry, and CreatedReadIDs' reads, from
+	// PrevEditionID to the audiobook edition SetEditionID (Fix editions).
+	ActionEditionFixed ActionKind = "edition_fixed"
 )
 
 // SyncAction is one Hardcover write, logged so "Remove from Hardcover" can
@@ -127,6 +130,14 @@ func (s *Store) Actions(asin string) ([]SyncAction, error) {
 func (s *Store) ClearActions(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM sync_actions WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("clear actions for %q: %w", asin, err)
+	}
+	return nil
+}
+
+// ClearActionKind forgets asin's logged writes of one kind.
+func (s *Store) ClearActionKind(asin string, kind ActionKind) error {
+	if _, err := s.db.Exec(`DELETE FROM sync_actions WHERE asin = ? AND kind = ?`, asin, string(kind)); err != nil {
+		return fmt.Errorf("clear %s actions for %q: %w", kind, asin, err)
 	}
 	return nil
 }

@@ -140,6 +140,9 @@ type hardcoverRemover interface {
 	DeleteRead(ctx context.Context, readID int64) error
 	UpdateUserBookStatus(ctx context.Context, userBookID int64, statusID int, rating *int, userDate *time.Time, editionID *int64) (hardcover.Entry, error)
 	ClearReadFinishDate(ctx context.Context, readID int64) error
+	EntryEditions(ctx context.Context, userBookID int64) (editionID *int64, reads []hardcover.ReadEdition, found bool, err error)
+	SetEntryEdition(ctx context.Context, userBookID, editionID int64) error
+	SetReadEdition(ctx context.Context, readID, editionID int64) error
 }
 
 // ErrRemovePlanChanged means what Remove would do now differs from what
@@ -233,6 +236,8 @@ func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, er
 			p.Deletes = append(p.Deletes, "the re-listen read the sync started")
 		case state.ActionPromoted:
 			p.Deletes = append(p.Deletes, "the reads the sync added, and moves the book back to "+statusName(plan.acts[i].PrevStatusID))
+		case state.ActionEditionFixed:
+			p.Deletes = append(p.Deletes, "the edition change Fix editions made, putting the book back on its earlier edition")
 		case state.ActionInserted:
 			insert = &plan.acts[i]
 		}
@@ -379,6 +384,55 @@ func undo(ctx context.Context, hc hardcoverRemover, act state.SyncAction) error 
 			return hc.ClearReadFinishDate(ctx, act.ReadID)
 		}
 		return nil
+	case state.ActionEditionFixed:
+		// An edition the user picked since stays; the rest still goes.
+		if err := UndoEditionFix(ctx, hc, act); !errors.Is(err, ErrEditionChanged) {
+			return err
+		}
+		return nil
 	}
 	return fmt.Errorf("unknown action kind %q", act.Kind)
+}
+
+// EditionMover is the part of the Hardcover client that reads and sets a
+// library entry's edition and its reads' editions.
+type EditionMover interface {
+	EntryEditions(ctx context.Context, userBookID int64) (editionID *int64, reads []hardcover.ReadEdition, found bool, err error)
+	SetEntryEdition(ctx context.Context, userBookID, editionID int64) error
+	SetReadEdition(ctx context.Context, readID, editionID int64) error
+}
+
+// ErrEditionChanged means the entry is no longer on the edition Fix
+// editions set, so putting it back was left alone.
+var ErrEditionChanged = errors.New("its edition changed on Hardcover since the move, so it was left alone")
+
+// UndoEditionFix moves an entry Fix editions moved back to its earlier
+// edition, with the reads it moved. An entry that is gone, or that the
+// user has put on another edition since, is left alone: the first returns
+// nil, the second ErrEditionChanged.
+func UndoEditionFix(ctx context.Context, hc EditionMover, act state.SyncAction) error {
+	if act.PrevEditionID == 0 {
+		return nil // there was no edition before
+	}
+	ed, reads, found, err := hc.EntryEditions(ctx, act.UserBookID)
+	if err != nil || !found {
+		return err
+	}
+	if ed == nil || *ed != act.SetEditionID {
+		if ed != nil && *ed == act.PrevEditionID {
+			return nil // already back
+		}
+		return ErrEditionChanged
+	}
+	if err := hc.SetEntryEdition(ctx, act.UserBookID, act.PrevEditionID); err != nil {
+		return err
+	}
+	for _, r := range reads {
+		if slices.Contains(act.CreatedReadIDs, r.ID) && r.EditionID != nil && *r.EditionID == act.SetEditionID {
+			if err := hc.SetReadEdition(ctx, r.ID, act.PrevEditionID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

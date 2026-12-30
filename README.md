@@ -355,6 +355,32 @@ to report the missing link. Your Hardcover entry for a book keeps its
 current edition, except a Want to Read entry, which moves to the linked
 audiobook edition when you start listening.
 
+### Fix editions
+
+Books synced before the app could tell which edition carries your Audible
+ASIN may sit on a print or ebook edition on your Hardcover shelf, so their
+length and progress come from the wrong edition. **Fix editions** on the
+**Needs you** page finds them: **Find books to fix** reads your Hardcover
+library once and lists every book whose entry isn't on the audiobook
+edition linked to your Audible copy. Nothing changes until you press
+**Move**.
+
+- By default only entries the app added are listed. Tick **Include books
+  that were on my shelf before the app** to add your own entries too.
+  Not wanted books are left out.
+- Moving changes only your library entry, and the reads that were on the
+  old edition; reads you put on another edition stay there. Hardcover's
+  catalog is never touched, so the token needs no extra scope.
+- Moves run one book at a time on the import queue's worker, after any
+  waiting imports, and wait out a running sync. A book whose edition you
+  changed on Hardcover after the preview is left alone.
+- Each move is logged. **Put back** moves the book, and the reads it
+  moved, back to the edition it had, unless you've picked another one
+  since. **Remove from my library** puts it back too.
+- A book whose audiobook isn't on Hardcover, or isn't linked to your
+  Audible copy, stays under **Audiobook editions to add**. Once it's
+  added there, **Find books to fix** picks it up.
+
 The web UI refuses import requests made by other sites' pages, so a page
 you visit can't use your token to write to Hardcover.
 

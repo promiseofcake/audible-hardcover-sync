@@ -100,7 +100,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema + importQueueSchema); err != nil {
+	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema + importQueueSchema + editionFixSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
@@ -185,6 +185,9 @@ func (s *Store) Get(asin string) (*BookState, error) {
 // new. A missing row is not an error.
 func (s *Store) Forget(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM sync_state WHERE asin = ?`, asin); err != nil {
+		return fmt.Errorf("forget %q: %w", asin, err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM edition_fixes WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("forget %q: %w", asin, err)
 	}
 	return s.ForgetEdition(asin)
