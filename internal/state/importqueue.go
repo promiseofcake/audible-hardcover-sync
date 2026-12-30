@@ -1,0 +1,275 @@
+package state
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Import queue statuses. Queued and Running items are waiting or under
+// way; the rest are finished and stay listed until cleared.
+const (
+	ImportQueued    = "queued"
+	ImportRunning   = "running"
+	ImportDone      = "done"
+	ImportElsewhere = "elsewhere"
+	ImportFailed    = "failed"
+)
+
+// ImportItem is one Audible import the user asked for. The queue is saved,
+// so imports carry on after a restart, and one worker runs them in order.
+type ImportItem struct {
+	ASIN   string
+	Title  string
+	Author string
+	// BookID is the Hardcover book the user asked to add the audiobook to,
+	// nil to let the server pick.
+	BookID *int64
+	// Matched and MatchBookID are the book's match when it was queued; the
+	// import runs only if the book is still matched the same way.
+	Matched     bool
+	MatchBookID int64
+	Status      string
+	Message     string
+	// ResultBookID, EditionID, Slug and Linked say where a finished import
+	// put the audiobook.
+	ResultBookID int64
+	EditionID    int64
+	Slug         string
+	Linked       bool
+	Attempts     int
+	QueuedAt     time.Time
+	UpdatedAt    time.Time
+	// NextTryAt is when a queued item that waits on Hardcover is looked at
+	// again.
+	NextTryAt time.Time
+}
+
+// Finished reports whether the item no longer waits or runs.
+func (i ImportItem) Finished() bool {
+	return i.Status != ImportQueued && i.Status != ImportRunning
+}
+
+const importQueueSchema = `
+CREATE TABLE IF NOT EXISTS import_queue (
+    asin TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    book_id INTEGER,
+    matched INTEGER NOT NULL DEFAULT 0,
+    match_book_id INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    result_book_id INTEGER NOT NULL DEFAULT 0,
+    edition_id INTEGER NOT NULL DEFAULT 0,
+    slug TEXT NOT NULL DEFAULT '',
+    linked INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    queued_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    next_try_at TEXT NOT NULL
+);`
+
+const importColumns = `asin, title, author, book_id, matched, match_book_id, status, message,
+	result_book_id, edition_id, slug, linked, attempts, queued_at, updated_at, next_try_at`
+
+func scanImport(scan func(dest ...any) error) (ImportItem, error) {
+	var it ImportItem
+	var bookID sql.NullInt64
+	var matched, linked int
+	var queuedAt, updatedAt, nextTry string
+	if err := scan(&it.ASIN, &it.Title, &it.Author, &bookID, &matched, &it.MatchBookID, &it.Status, &it.Message,
+		&it.ResultBookID, &it.EditionID, &it.Slug, &linked, &it.Attempts, &queuedAt, &updatedAt, &nextTry); err != nil {
+		return it, err
+	}
+	if bookID.Valid {
+		it.BookID = &bookID.Int64
+	}
+	it.Matched, it.Linked = matched == 1, linked == 1
+	it.QueuedAt, _ = time.Parse(time.RFC3339Nano, queuedAt)
+	it.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedAt)
+	it.NextTryAt, _ = time.Parse(time.RFC3339Nano, nextTry)
+	return it, nil
+}
+
+func nowText() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+// EnqueueImport adds an import to the end of the queue. A finished item for
+// the same book is replaced; a waiting or running one is kept, and added is
+// false.
+func (s *Store) EnqueueImport(it ImportItem) (added bool, err error) {
+	now := nowText()
+	res, err := s.db.Exec(`
+		INSERT INTO import_queue (asin, title, author, book_id, matched, match_book_id, status, queued_at, updated_at, next_try_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(asin) DO UPDATE SET
+			title = excluded.title, author = excluded.author, book_id = excluded.book_id,
+			matched = excluded.matched, match_book_id = excluded.match_book_id,
+			status = excluded.status, message = '', result_book_id = 0, edition_id = 0,
+			slug = '', linked = 0, attempts = 0, queued_at = excluded.queued_at,
+			updated_at = excluded.updated_at, next_try_at = excluded.next_try_at
+		WHERE import_queue.status NOT IN ('queued', 'running')`,
+		it.ASIN, it.Title, it.Author, it.BookID, boolToInt(it.Matched), it.MatchBookID, ImportQueued, now, now, now)
+	if err != nil {
+		return false, fmt.Errorf("queue import %q: %w", it.ASIN, err)
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// QueuedImport returns the book's queue item, nil when it has none.
+func (s *Store) QueuedImport(asin string) (*ImportItem, error) {
+	it, err := scanImport(s.db.QueryRow(`SELECT `+importColumns+` FROM import_queue WHERE asin = ?`, asin).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read queued import %q: %w", asin, err)
+	}
+	return &it, nil
+}
+
+// ImportQueue lists every item in the order they were queued.
+func (s *Store) ImportQueue() ([]ImportItem, error) {
+	rows, err := s.db.Query(`SELECT ` + importColumns + ` FROM import_queue ORDER BY queued_at, asin`)
+	if err != nil {
+		return nil, fmt.Errorf("list import queue: %w", err)
+	}
+	defer rows.Close()
+	var out []ImportItem
+	for rows.Next() {
+		it, err := scanImport(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("scan import queue row: %w", err)
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// NextImport marks the first queued item that is due as running and
+// returns it; nil when none is due.
+func (s *Store) NextImport(now time.Time) (*ImportItem, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("next import: %w", err)
+	}
+	defer tx.Rollback()
+	it, err := scanImport(tx.QueryRow(`
+		SELECT `+importColumns+` FROM import_queue
+		WHERE status = 'queued' AND next_try_at <= ?
+		ORDER BY queued_at, asin LIMIT 1`, now.UTC().Format(time.RFC3339Nano)).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("next import: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE import_queue SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE asin = ?`,
+		nowText(), it.ASIN); err != nil {
+		return nil, fmt.Errorf("start import %q: %w", it.ASIN, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("start import %q: %w", it.ASIN, err)
+	}
+	it.Status = ImportRunning
+	it.Attempts++
+	return &it, nil
+}
+
+// NextImportDue returns when the next queued item is due; ok is false when
+// nothing is queued.
+func (s *Store) NextImportDue() (at time.Time, ok bool, err error) {
+	var next sql.NullString
+	if err := s.db.QueryRow(`SELECT MIN(next_try_at) FROM import_queue WHERE status = 'queued'`).Scan(&next); err != nil {
+		return time.Time{}, false, fmt.Errorf("next import due: %w", err)
+	}
+	if !next.Valid {
+		return time.Time{}, false, nil
+	}
+	at, _ = time.Parse(time.RFC3339Nano, next.String)
+	return at, true, nil
+}
+
+// RetryImport puts a running item back in the queue, to be tried again at
+// next, with message saying why it waits.
+func (s *Store) RetryImport(asin string, next time.Time, message string) error {
+	_, err := s.db.Exec(`UPDATE import_queue SET status = 'queued', message = ?, next_try_at = ?, updated_at = ? WHERE asin = ? AND status = 'running'`,
+		message, next.UTC().Format(time.RFC3339Nano), nowText(), asin)
+	if err != nil {
+		return fmt.Errorf("retry import %q: %w", asin, err)
+	}
+	return nil
+}
+
+// SetImportMessage says what a running item is waiting on.
+func (s *Store) SetImportMessage(asin, message string) error {
+	_, err := s.db.Exec(`UPDATE import_queue SET message = ?, updated_at = ? WHERE asin = ? AND status = 'running'`,
+		message, nowText(), asin)
+	if err != nil {
+		return fmt.Errorf("set import message %q: %w", asin, err)
+	}
+	return nil
+}
+
+// FinishImport records a running item's outcome. status must be one of
+// ImportDone, ImportElsewhere or ImportFailed.
+func (s *Store) FinishImport(it ImportItem) error {
+	switch it.Status {
+	case ImportDone, ImportElsewhere, ImportFailed:
+	default:
+		return fmt.Errorf("finish import %q: %q is not a finished status", it.ASIN, it.Status)
+	}
+	_, err := s.db.Exec(`
+		UPDATE import_queue SET status = ?, message = ?, result_book_id = ?, edition_id = ?, slug = ?, linked = ?, updated_at = ?
+		WHERE asin = ? AND status = 'running'`,
+		it.Status, it.Message, it.ResultBookID, it.EditionID, it.Slug, boolToInt(it.Linked), nowText(), it.ASIN)
+	if err != nil {
+		return fmt.Errorf("finish import %q: %w", it.ASIN, err)
+	}
+	return nil
+}
+
+// RequeueRunningImports puts items that were running when the app stopped
+// back in the queue, first. Their import may have reached Hardcover, which
+// the pending import record covers: the next run only checks.
+func (s *Store) RequeueRunningImports() (int, error) {
+	res, err := s.db.Exec(`UPDATE import_queue SET status = 'queued', next_try_at = ?, updated_at = ? WHERE status = 'running'`,
+		nowText(), nowText())
+	if err != nil {
+		return 0, fmt.Errorf("requeue running imports: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+// CancelQueuedImports removes every item still waiting its turn (not one
+// that is running) and returns how many.
+func (s *Store) CancelQueuedImports() (int, error) {
+	res, err := s.db.Exec(`DELETE FROM import_queue WHERE status = 'queued'`)
+	if err != nil {
+		return 0, fmt.Errorf("cancel queued imports: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+// CancelQueuedImport removes the book's item if it is still waiting its
+// turn; ok is false when it isn't (running, finished or not queued).
+func (s *Store) CancelQueuedImport(asin string) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM import_queue WHERE asin = ? AND status = 'queued'`, asin)
+	if err != nil {
+		return false, fmt.Errorf("cancel queued import %q: %w", asin, err)
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ClearFinishedImports removes finished items from the list.
+func (s *Store) ClearFinishedImports() error {
+	if _, err := s.db.Exec(`DELETE FROM import_queue WHERE status NOT IN ('queued', 'running')`); err != nil {
+		return fmt.Errorf("clear finished imports: %w", err)
+	}
+	return nil
+}

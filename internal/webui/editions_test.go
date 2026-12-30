@@ -3,6 +3,7 @@ package webui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	gosync "sync"
@@ -69,13 +70,31 @@ func postImport(t *testing.T, srv *Server, body string) *httptest.ResponseRecord
 	return rec
 }
 
+// doImport runs one import the way the queue's worker does, and writes
+// its outcome as an HTTP answer.
+func doImport(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var req audibleImportRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	status, out := srv.importAudible(context.Background(), req)
+	rec := httptest.NewRecorder()
+	if e, ok := out.(*apiError); ok {
+		writeError(rec, e.status, e.err)
+	} else {
+		writeJSON(rec, status, out)
+	}
+	return rec
+}
+
 func TestAudibleImport_UnmatchedBookIsMatchedToImport(t *testing.T) {
 	store := newTestStore(t)
 	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Author: "Frank Herbert", Status: state.StatusInProgress, Unmatched: true})
 	imp := &fakeImporter{res: hardcover.AudibleImport{Status: "created", BookID: 10, EditionID: 55, Slug: "dune", Linked: true}}
 	srv := New(store, imp)
 
-	rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	rec := doImport(t, srv, `{"asin":"B08GB58KD5"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
 	}
@@ -104,7 +123,7 @@ func TestAudibleImport_AnchoredToMatchedBookKeepsStatus(t *testing.T) {
 	imp := &fakeImporter{res: hardcover.AudibleImport{Status: "loaded", BookID: 10, EditionID: 56, Linked: true}}
 	srv := New(store, imp)
 
-	if rec := postImport(t, srv, `{"asin":"B08GB58KD5","hardcoverBookId":10}`); rec.Code != http.StatusOK {
+	if rec := doImport(t, srv, `{"asin":"B08GB58KD5","hardcoverBookId":10}`); rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
 	}
 	if len(imp.imports) != 1 || imp.imports[0] == nil || *imp.imports[0] != 10 {
@@ -136,7 +155,7 @@ func TestAudibleImport_Errors(t *testing.T) {
 			store := newTestStore(t)
 			store.Upsert(state.BookState{ASIN: "B08GB58KD5", Status: state.StatusInProgress, Unmatched: true})
 			srv := New(store, &fakeImporter{err: tt.err, res: tt.res})
-			rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+			rec := doImport(t, srv, `{"asin":"B08GB58KD5"}`)
 			if rec.Code != tt.want {
 				t.Fatalf("status = %d, want %d (body %s)", rec.Code, tt.want, rec.Body)
 			}
@@ -160,7 +179,7 @@ func TestAudibleImport_CheckDoesNotImport(t *testing.T) {
 	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Status: state.StatusInProgress, Unmatched: true})
 	store.SetPendingImport("B08GB58KD5", nil)
 	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 10, EditionID: 55}}
-	if rec := postImport(t, New(store, imp), `{"asin":"B08GB58KD5","check":true}`); rec.Code != http.StatusOK {
+	if rec := doImport(t, New(store, imp), `{"asin":"B08GB58KD5","check":true}`); rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
 	if len(imp.checks) != 1 || len(imp.imports) != 0 {
@@ -204,7 +223,7 @@ func TestAudibleImport_AttachesToTheOneExistingBook(t *testing.T) {
 		}},
 		res: hardcover.AudibleImport{BookID: 10, EditionID: 55},
 	}
-	if rec := postImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusOK {
+	if rec := doImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
 	}
 	if len(imp.imports) != 1 || imp.imports[0] == nil || *imp.imports[0] != 10 {
@@ -225,7 +244,7 @@ func TestAudibleImport_TwoExistingBooksStayUnanchored(t *testing.T) {
 		}},
 		res: hardcover.AudibleImport{BookID: 10, EditionID: 55},
 	}
-	postImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
+	doImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
 	if len(imp.imports) != 1 || imp.imports[0] != nil {
 		t.Errorf("imports = %v, want unanchored when two books fit", imp.imports)
 	}
@@ -281,7 +300,7 @@ func TestAudibleImport_CheckKeepsTheAnchor(t *testing.T) {
 		res:          hardcover.AudibleImport{Pending: true},
 	}
 	srv := New(store, imp)
-	rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	rec := doImport(t, srv, `{"asin":"B08GB58KD5"}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d", rec.Code)
 	}
@@ -298,13 +317,13 @@ func TestAudibleImport_RejectsAnotherBookThanTheMatch(t *testing.T) {
 	id := int64(100)
 	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Status: state.StatusInProgress, HardcoverBookID: &id})
 	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 200, EditionID: 5}}
-	rec := postImport(t, New(store, imp), `{"asin":"B08GB58KD5","hardcoverBookId":200}`)
+	rec := doImport(t, New(store, imp), `{"asin":"B08GB58KD5","hardcoverBookId":200}`)
 	if rec.Code != http.StatusConflict || len(imp.imports) != 0 {
 		t.Fatalf("status = %d, imports = %d; want 409 and no import", rec.Code, len(imp.imports))
 	}
 	// Without an id the import targets the match, 100.
 	imp.res.BookID = 100
-	postImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
+	doImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
 	if len(imp.imports) != 1 || imp.imports[0] == nil || *imp.imports[0] != 100 {
 		t.Errorf("imports = %v, want one anchored to the match 100", imp.imports)
 	}
@@ -314,7 +333,7 @@ func TestAudibleImport_UnmatchedBookTakesNoClientBook(t *testing.T) {
 	store := newTestStore(t)
 	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Author: "Frank Herbert", Unmatched: true})
 	imp := &fakeImporter{}
-	if rec := postImport(t, New(store, imp), `{"asin":"B08GB58KD5","hardcoverBookId":200}`); rec.Code != http.StatusBadRequest || len(imp.imports) != 0 {
+	if rec := doImport(t, New(store, imp), `{"asin":"B08GB58KD5","hardcoverBookId":200}`); rec.Code != http.StatusBadRequest || len(imp.imports) != 0 {
 		t.Fatalf("status = %d, imports = %d; want 400 and no import", rec.Code, len(imp.imports))
 	}
 }
@@ -326,7 +345,7 @@ func TestAudibleImport_NoAuthorNoAutomaticBook(t *testing.T) {
 		fakeSearcher: fakeSearcher{results: []hardcover.SearchResult{{ID: 10, Title: "Home", AuthorNames: []string{"Toni Morrison"}}}},
 		res:          hardcover.AudibleImport{BookID: 11, EditionID: 55},
 	}
-	postImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
+	doImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
 	if len(imp.imports) != 1 || imp.imports[0] != nil {
 		t.Errorf("imports = %v, want unanchored without an author", imp.imports)
 	}
@@ -337,13 +356,13 @@ func TestAudibleImport_PendingCheckKeepsNoAnchor(t *testing.T) {
 	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Author: "Frank Herbert", Unmatched: true})
 	imp := &fakeImporter{res: hardcover.AudibleImport{Pending: true}}
 	srv := New(store, imp)
-	if rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusAccepted {
+	if rec := doImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d", rec.Code)
 	}
 	// A matching book shows up in search before the check.
 	imp.results = []hardcover.SearchResult{{ID: 10, Title: "Dune", AuthorNames: []string{"Frank Herbert"}}}
 	imp.res = hardcover.AudibleImport{BookID: 12, EditionID: 55}
-	if rec := postImport(t, srv, `{"asin":"B08GB58KD5","check":true}`); rec.Code != http.StatusOK {
+	if rec := doImport(t, srv, `{"asin":"B08GB58KD5","check":true}`); rec.Code != http.StatusOK {
 		t.Fatalf("check status = %d, body %s", rec.Code, rec.Body)
 	}
 	if len(imp.checks) != 1 || imp.checks[0] != nil {
@@ -352,8 +371,8 @@ func TestAudibleImport_PendingCheckKeepsNoAnchor(t *testing.T) {
 	// Pressing Add again while pending only checks, never imports twice.
 	store.Upsert(state.BookState{ASIN: "B2", Unmatched: true})
 	imp.res = hardcover.AudibleImport{Pending: true}
-	postImport(t, srv, `{"asin":"B2"}`)
-	postImport(t, srv, `{"asin":"B2"}`)
+	doImport(t, srv, `{"asin":"B2"}`)
+	doImport(t, srv, `{"asin":"B2"}`)
 	if len(imp.imports) != 2 {
 		t.Errorf("imports = %d, want B08GB58KD5's and one for B2", len(imp.imports))
 	}
@@ -366,29 +385,9 @@ func TestAudibleImport_AlreadyImportedDoesNotWriteAgain(t *testing.T) {
 	ed := int64(55)
 	store.SetEdition(state.EditionRecord{ASIN: "B08GB58KD5", BookID: 10, EditionID: &ed, Imported: true})
 	imp := &fakeImporter{}
-	rec := postImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
+	rec := doImport(t, New(store, imp), `{"asin":"B08GB58KD5"}`)
 	if rec.Code != http.StatusOK || len(imp.imports) != 0 {
 		t.Fatalf("status = %d, imports = %d; want 200 without an import", rec.Code, len(imp.imports))
-	}
-}
-
-func TestAudibleImport_ConcurrentRequestsImportOnce(t *testing.T) {
-	store := newTestStore(t)
-	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Unmatched: true})
-	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 10, EditionID: 55}, block: make(chan struct{}), started: make(chan struct{})}
-	srv := New(store, imp)
-	first := make(chan int)
-	go func() { first <- postImport(t, srv, `{"asin":"B08GB58KD5"}`).Code }()
-	<-imp.started
-	if rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusAccepted {
-		t.Errorf("second request status = %d, want 202 pending while the first runs", rec.Code)
-	}
-	close(imp.block)
-	if code := <-first; code != http.StatusOK {
-		t.Errorf("first request status = %d", code)
-	}
-	if len(imp.imports) != 1 {
-		t.Errorf("imports = %d, want 1", len(imp.imports))
 	}
 }
 
@@ -398,7 +397,7 @@ func TestAudibleImport_KeepsProgressWrittenMeanwhile(t *testing.T) {
 	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 10, EditionID: 55}, block: make(chan struct{}), started: make(chan struct{})}
 	srv := New(store, imp)
 	done := make(chan int)
-	go func() { done <- postImport(t, srv, `{"asin":"B08GB58KD5"}`).Code }()
+	go func() { done <- doImport(t, srv, `{"asin":"B08GB58KD5"}`).Code }()
 	<-imp.started
 	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Status: state.StatusInProgress, PercentComplete: 70, Unmatched: true})
 	close(imp.block)
@@ -408,16 +407,6 @@ func TestAudibleImport_KeepsProgressWrittenMeanwhile(t *testing.T) {
 	bs, _ := store.Get("B08GB58KD5")
 	if bs.PercentComplete != 70 || bs.HardcoverBookID == nil || *bs.HardcoverBookID != 10 {
 		t.Errorf("state = %+v, want 70%% kept and matched to 10", bs)
-	}
-}
-
-func TestAudibleImport_RefusedWhileASyncRuns(t *testing.T) {
-	store := newTestStore(t)
-	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Unmatched: true})
-	imp := &fakeImporter{}
-	srv := New(store, imp).WithService(&fakeService{syncing: true}, context.Background(), nil)
-	if rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusConflict || len(imp.imports) != 0 {
-		t.Fatalf("status = %d, imports = %d; want 409 and no import", rec.Code, len(imp.imports))
 	}
 }
 
@@ -447,8 +436,8 @@ func TestAudibleImport_StrictJSON(t *testing.T) {
 	if rec.Code >= 400 {
 		t.Errorf("charset status = %d, body %s", rec.Code, rec.Body)
 	}
-	if len(imp.imports) != 1 {
-		t.Errorf("imports = %d, want only the valid request", len(imp.imports))
+	if q, _ := store.ImportQueue(); len(q) != 1 || len(imp.imports) != 0 {
+		t.Errorf("queue = %+v, imports = %d; want only the valid request queued", q, len(imp.imports))
 	}
 }
 
@@ -458,7 +447,7 @@ func TestAudibleImport_LandedElsewhereIsRecordedAndNotRepeated(t *testing.T) {
 	imp := &fakeImporter{err: &hardcover.ImportConflict{Reason: "edition 30497449 isn't an audiobook", BookID: 55, EditionID: 30497449, Slug: "i-am-cowboy"}}
 	srv := New(store, imp)
 
-	rec := postImport(t, srv, `{"asin":"B0106GNI6K"}`)
+	rec := doImport(t, srv, `{"asin":"B0106GNI6K"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
 	}
@@ -472,7 +461,7 @@ func TestAudibleImport_LandedElsewhereIsRecordedAndNotRepeated(t *testing.T) {
 	}
 
 	// A second press only looks; it doesn't import again.
-	rec = postImport(t, srv, `{"asin":"B0106GNI6K"}`)
+	rec = doImport(t, srv, `{"asin":"B0106GNI6K"}`)
 	got = decodeJSON[audibleImportResponse](t, rec)
 	if rec.Code != http.StatusOK || got.Status != "elsewhere" || got.Slug != "i-am-cowboy" {
 		t.Errorf("second press = %d %+v", rec.Code, got)
@@ -483,80 +472,13 @@ func TestAudibleImport_LandedElsewhereIsRecordedAndNotRepeated(t *testing.T) {
 
 	// Once Hardcover has the audiobook, the next press matches it.
 	imp.audible = &hardcover.AudibleImport{Status: "loaded", BookID: 77, EditionID: 88, Slug: "nazi-hunter-atlantis", Linked: true}
-	rec = postImport(t, srv, `{"asin":"B0106GNI6K"}`)
+	rec = doImport(t, srv, `{"asin":"B0106GNI6K"}`)
 	got = decodeJSON[audibleImportResponse](t, rec)
 	if got.Status != "added" || got.HardcoverBookID != 77 || len(imp.imports) != 1 {
 		t.Errorf("after the fix = %+v, imports %d", got, len(imp.imports))
 	}
 	if c, _ := store.ImportConflictFor("B0106GNI6K"); c != nil {
 		t.Errorf("conflict = %+v, want cleared once matched", c)
-	}
-}
-
-func TestAudibleImport_SlowImportAnswersPendingThenCheckCollectsIt(t *testing.T) {
-	// A proxy in front of the app would time out a long import. The
-	// request answers pending, the import carries on, and a check returns
-	// its outcome without importing again.
-	old := importJobWait
-	importJobWait = 50 * time.Millisecond
-	t.Cleanup(func() { importJobWait = old })
-	store := newTestStore(t)
-	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
-	imp := &fakeImporter{res: hardcover.AudibleImport{Status: "created", BookID: 10, EditionID: 55, Slug: "dune", Linked: true}, block: make(chan struct{}), started: make(chan struct{})}
-	srv := New(store, imp)
-
-	rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
-	if got := decodeJSON[audibleImportResponse](t, rec); rec.Code != http.StatusAccepted || got.Status != "pending" {
-		t.Fatalf("slow import = %d %+v, want 202 pending", rec.Code, got)
-	}
-	close(imp.block)
-	var got audibleImportResponse
-	for i := 0; i < 50; i++ {
-		rec = postImport(t, srv, `{"asin":"B08GB58KD5","check":true}`)
-		if got = decodeJSON[audibleImportResponse](t, rec); got.Status != "pending" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if rec.Code != http.StatusOK || got.Status != "added" || got.HardcoverBookID != 10 {
-		t.Errorf("check = %d %s, want the import's outcome", rec.Code, rec.Body)
-	}
-	if len(imp.imports) != 1 {
-		t.Errorf("imports = %d, want 1", len(imp.imports))
-	}
-}
-
-func TestAudibleImport_QueuedImportKeepsItsTarget(t *testing.T) {
-	// Asked for while the book was unmatched; by its turn the user matched
-	// it to another book. The import must not silently anchor there.
-	store := newTestStore(t)
-	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Author: "Frank Herbert", Unmatched: true})
-	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 10, EditionID: 55}}
-	gate := make(chan struct{})
-	svc := &fakeService{exclusiveGate: gate}
-	srv := New(store, imp).WithService(svc, context.Background(), nil)
-	old := importJobWait
-	importJobWait = 20 * time.Millisecond
-	t.Cleanup(func() { importJobWait = old })
-
-	rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
-	got := decodeJSON[audibleImportResponse](t, rec)
-	if got.Status != "pending" || got.OperationID == "" {
-		t.Fatalf("first answer = %+v, want pending with an operation id", got)
-	}
-	matched := int64(99)
-	store.Upsert(state.BookState{ASIN: "B08GB58KD5", HardcoverBookID: &matched})
-	close(gate)
-	var rec2 *httptest.ResponseRecorder
-	for i := 0; i < 50; i++ {
-		rec2 = postImport(t, srv, `{"asin":"B08GB58KD5","check":true,"operationId":"`+got.OperationID+`"}`)
-		if rec2.Code != http.StatusAccepted {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if rec2.Code != http.StatusConflict || len(imp.imports) != 0 {
-		t.Errorf("outcome = %d %s, imports %d; want 409 and no import", rec2.Code, rec2.Body, len(imp.imports))
 	}
 }
 
@@ -567,7 +489,7 @@ func TestAudibleImport_FailedConfirmationStaysPendingAndChecks(t *testing.T) {
 	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
 	imp := &fakeImporter{err: errors.New("connection reset")}
 	srv := New(store, imp)
-	if rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusBadGateway {
+	if rec := doImport(t, srv, `{"asin":"B08GB58KD5"}`); rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d %s, want 502", rec.Code, rec.Body)
 	}
 	if p, _ := store.PendingImport("B08GB58KD5"); p == nil {
@@ -575,7 +497,7 @@ func TestAudibleImport_FailedConfirmationStaysPendingAndChecks(t *testing.T) {
 	}
 	imp.err = nil
 	imp.res = hardcover.AudibleImport{Status: "created", BookID: 10, EditionID: 55, Linked: true}
-	rec := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	rec := doImport(t, srv, `{"asin":"B08GB58KD5"}`)
 	if got := decodeJSON[audibleImportResponse](t, rec); got.Status != "added" {
 		t.Fatalf("second press = %d %+v", rec.Code, got)
 	}
@@ -593,7 +515,7 @@ func TestAudibleImport_LongPendingWithNothingOnHardcoverLetsYouStartOver(t *test
 	t.Cleanup(func() { pendingReconcileAge = old })
 	imp := &fakeImporter{res: hardcover.AudibleImport{Pending: true}}
 	srv := New(store, imp)
-	rec := postImport(t, srv, `{"asin":"B08GB58KD5","check":true}`)
+	rec := doImport(t, srv, `{"asin":"B08GB58KD5","check":true}`)
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "press Add to try again") {
 		t.Fatalf("check = %d %s, want a 409 that lets you start over", rec.Code, rec.Body)
 	}
@@ -602,73 +524,6 @@ func TestAudibleImport_LongPendingWithNothingOnHardcoverLetsYouStartOver(t *test
 	}
 	if imp.looks != 1 || len(imp.imports) != 0 {
 		t.Errorf("looks = %d, imports = %d; want one read-only look and no import", imp.looks, len(imp.imports))
-	}
-}
-
-func TestAudibleImport_OutcomeGoesToItsOwnOperation(t *testing.T) {
-	old := importJobWait
-	importJobWait = 20 * time.Millisecond
-	t.Cleanup(func() { importJobWait = old })
-	store := newTestStore(t)
-	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
-	imp := &fakeImporter{res: hardcover.AudibleImport{Status: "created", BookID: 10, EditionID: 55}, block: make(chan struct{}), started: make(chan struct{})}
-	srv := New(store, imp)
-	got := decodeJSON[audibleImportResponse](t, postImport(t, srv, `{"asin":"B08GB58KD5"}`))
-	close(imp.block)
-	time.Sleep(50 * time.Millisecond)
-	if rec := postImport(t, srv, `{"asin":"B08GB58KD5","check":true,"operationId":"someone-else"}`); rec.Code == http.StatusOK {
-		t.Errorf("another operation's check = %d %s, want not this outcome", rec.Code, rec.Body)
-	}
-	rec := postImport(t, srv, `{"asin":"B08GB58KD5","check":true,"operationId":"`+got.OperationID+`"}`)
-	if out := decodeJSON[audibleImportResponse](t, rec); out.Status != "added" {
-		t.Errorf("own check = %d %+v, want the outcome", rec.Code, out)
-	}
-}
-
-func TestAudibleImport_AbandonedOutcomeExpires(t *testing.T) {
-	old, oldTTL := importJobWait, importOutcomeTTL
-	importJobWait, importOutcomeTTL = 10*time.Millisecond, 30*time.Millisecond
-	t.Cleanup(func() { importJobWait, importOutcomeTTL = old, oldTTL })
-	store := newTestStore(t)
-	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
-	imp := &fakeImporter{res: hardcover.AudibleImport{Status: "created", BookID: 10, EditionID: 55}, block: make(chan struct{}), started: make(chan struct{})}
-	srv := New(store, imp)
-	postImport(t, srv, `{"asin":"B08GB58KD5"}`)
-	close(imp.block)
-	time.Sleep(150 * time.Millisecond)
-	if _, ok := srv.importJobs.Load("B08GB58KD5"); ok {
-		t.Error("finished outcome still held after its TTL, want it dropped")
-	}
-}
-
-func TestBookOps_MatchAndNotWantedWaitForAnImport(t *testing.T) {
-	store := newTestStore(t)
-	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
-	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 10, EditionID: 55}, block: make(chan struct{}), started: make(chan struct{})}
-	srv := New(store, imp)
-	old := importJobWait
-	importJobWait = 10 * time.Millisecond
-	t.Cleanup(func() { importJobWait = old })
-	first := postImport(t, srv, `{"asin":"B08GB58KD5"}`)
-	select {
-	case <-imp.started:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("import never started: %d %s", first.Code, first.Body)
-	}
-	defer close(imp.block)
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/resolve", strings.NewReader(`{"asin":"B08GB58KD5","hardcoverBookId":99}`))
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusConflict {
-		t.Errorf("match during an import = %d, want 409", rec.Code)
-	}
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPost, "/api/editions/B08GB58KD5/dismiss", nil)
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusConflict {
-		t.Errorf("dismiss during an import = %d, want 409", rec.Code)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/app"
@@ -19,13 +20,15 @@ type fakeService struct {
 	// exclusiveGate, when set, holds Exclusive until it is closed, like a
 	// running sync.
 	exclusiveGate chan struct{}
-	tokenErr      error
-	finishErr     error
-	resetErr      error
-	syncCalled    chan struct{}
-	targets       []app.NotifyTarget
-	testErr       error
-	prefsErr      error
+	// syncRuns is how many Exclusive calls answer ErrSyncRunning first.
+	syncRuns   atomic.Int32
+	tokenErr   error
+	finishErr  error
+	resetErr   error
+	syncCalled chan struct{}
+	targets    []app.NotifyTarget
+	testErr    error
+	prefsErr   error
 
 	reviewItems []app.ReviewItem
 	waiting     int
@@ -94,7 +97,7 @@ func (f *fakeService) Sync(context.Context) (state.SyncReport, error) {
 func (f *fakeService) Syncing() bool { return f.syncing }
 
 func (f *fakeService) Exclusive(_ context.Context, fn func() error) error {
-	if f.syncing {
+	if f.syncing || f.syncRuns.Add(-1) >= 0 {
 		return app.ErrSyncRunning
 	}
 	if f.exclusiveGate != nil {
