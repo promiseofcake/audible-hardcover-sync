@@ -322,6 +322,13 @@ audiobook edition when you start listening.
 The web UI refuses import requests made by other sites' pages, so a page
 you visit can't use your token to write to Hardcover.
 
+To try this before it's released, use the image built from the
+`hardcover-metadata` branch, `ghcr.io/<owner>/audible-hardcover-sync:hardcover-metadata`,
+where `<owner>` is the account whose Actions built it. A package pushed
+from a fork starts out private: pull it after `docker login ghcr.io` with
+a token that can read packages. Point it at a copy of your `/data` folder
+to keep your current install's state as it is.
+
 The import needs a token with the `write:catalog:append` scope, which the
 **E-reader / sync client** preset may not include. Without it the button
 says so and nothing changes; create a token that adds that scope and save
