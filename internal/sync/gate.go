@@ -16,6 +16,9 @@ const (
 	ModeSkipShared    = "skip_shared"
 	ModeConfirmShared = "confirm_shared"
 	ModeConfirmAll    = "confirm_all"
+	// ModeConfirmUnsure holds own and shared books like ModeConfirmAll,
+	// but an own book whose match is clean syncs without waiting.
+	ModeConfirmUnsure = "confirm_unsure"
 )
 
 // Held reports whether an undecided book waits for the user's review under
@@ -25,7 +28,7 @@ func Held(mode string, shared bool, d state.Decision) bool {
 	if d != state.DecisionNone {
 		return false
 	}
-	return mode == ModeConfirmAll || (mode == ModeConfirmShared && shared)
+	return mode == ModeConfirmAll || mode == ModeConfirmUnsure || (mode == ModeConfirmShared && shared)
 }
 
 // allowed reports whether the sync may write item to Hardcover. A per-book

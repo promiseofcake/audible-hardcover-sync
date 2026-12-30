@@ -175,8 +175,8 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 		if !allowed(d.SyncMode, item, rb) {
 			held := Held(d.SyncMode, item.Shared, decisionOf(rb))
 			if held {
-				// Under "Confirm every book" a clean match doesn't wait:
-				// only the books that need the user are held.
+				// Under "Confirm unsure books" a clean match doesn't
+				// wait: only the books that need the user are held.
 				m, isClean, err := cleanMatch(ctx, d, item, prior)
 				if errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
 					return result, err
@@ -452,13 +452,13 @@ const CleanScore = 0.95
 // they match cleanly; the rest wait for the next sync.
 const maxCleanChecks = 25
 
-// cleanMatch looks up a book held by "Confirm every book" (shared books
+// cleanMatch looks up a book held by "Confirm unsure books" (shared books
 // stay held) and reports whether it matches cleanly: an audiobook edition
 // found by an identifier (the ASIN, its Audible link or the ISBN), by a
 // Strict title and author match, or on the book the user matched by hand.
 // Lookups only read, and come out of a budget.
 func cleanMatch(ctx context.Context, d Deps, item audible.LibraryItem, prior *state.BookState) (hardcover.BookMatch, bool, error) {
-	if d.SyncMode != ModeConfirmAll || item.Shared || !spend(d.cleanBudget) {
+	if d.SyncMode != ModeConfirmUnsure || item.Shared || !spend(d.cleanBudget) {
 		return hardcover.BookMatch{}, false, nil
 	}
 	m, err := resolveBookID(ctx, d, item, prior)

@@ -21,6 +21,7 @@ func TestAllowed(t *testing.T) {
 		"skip_shared":    {true, false},
 		"confirm_shared": {true, false},
 		"confirm_all":    {false, false},
+		"confirm_unsure": {false, false},
 	}
 	for mode, want := range undecided {
 		for i, shared := range []bool{false, true} {
@@ -55,6 +56,9 @@ func TestHeld(t *testing.T) {
 		{"confirm_all", false, state.DecisionNone, true},
 		{"confirm_all", false, state.DecisionSync, false},
 		{"confirm_all", false, state.DecisionNotWanted, false},
+		{"confirm_unsure", false, state.DecisionNone, true},
+		{"confirm_unsure", true, state.DecisionNone, true},
+		{"confirm_unsure", false, state.DecisionSync, false},
 	}
 	for _, tt := range tests {
 		if got := Held(tt.mode, tt.shared, tt.d); got != tt.want {
@@ -84,7 +88,29 @@ func storedDecision(t *testing.T, store *state.Store, asin string) state.Decisio
 	return rb.Decision
 }
 
-func TestRun_ConfirmAllHoldsBooksThatNeedYou(t *testing.T) {
+func TestRun_ConfirmAllHoldsEveryBook(t *testing.T) {
+	// Even a clean match (the ASIN's Audible link) waits for review.
+	fh := newFakeHardcover()
+	fh.byASIN = map[string]int64{"A1": 777}
+	store := newTestStore(t)
+	fn := &fakeNotifier{}
+	items := []audible.LibraryItem{
+		{ASIN: "A1", Title: "Matched", IsFinished: true, PercentComplete: 100},
+		{ASIN: "A2", Title: "Unmatchable", IsFinished: true, PercentComplete: 100},
+	}
+	res := runMode(t, "confirm_all", items, fh, store, fn)
+	if res.Waiting != 2 || res.Synced != 0 || res.Unmatched != 0 {
+		t.Errorf("Result = %+v, want Waiting 2 only", res)
+	}
+	if len(fh.inserted) != 0 || len(fn.notified) != 0 || fh.identifierLookups != 0 {
+		t.Errorf("inserted %v notified %v lookups %d, want none", fh.inserted, fn.notified, fh.identifierLookups)
+	}
+	if bs, _ := store.Get("A2"); bs != nil {
+		t.Errorf("held book got sync state %+v", bs)
+	}
+}
+
+func TestRun_ConfirmUnsureHoldsOnlyBooksThatNeedYou(t *testing.T) {
 	// A clean match (here the ASIN's Audible link) syncs without waiting;
 	// a book with no match waits for review.
 	fh := newFakeHardcover()
@@ -95,7 +121,7 @@ func TestRun_ConfirmAllHoldsBooksThatNeedYou(t *testing.T) {
 		{ASIN: "A1", Title: "Matched", IsFinished: true, PercentComplete: 100},
 		{ASIN: "A2", Title: "Unmatchable", IsFinished: true, PercentComplete: 100},
 	}
-	res := runMode(t, "confirm_all", items, fh, store, fn)
+	res := runMode(t, "confirm_unsure", items, fh, store, fn)
 	if res.Waiting != 1 || res.Synced != 1 || res.Unmatched != 0 {
 		t.Errorf("Result = %+v, want Synced 1, Waiting 1", res)
 	}
@@ -113,7 +139,7 @@ func TestRun_ConfirmAllHoldsBooksThatNeedYou(t *testing.T) {
 	}
 }
 
-func TestRun_ConfirmAllCleanMatchRules(t *testing.T) {
+func TestRun_ConfirmUnsureCleanMatchRules(t *testing.T) {
 	tests := []struct {
 		name     string
 		item     audible.LibraryItem
@@ -140,7 +166,7 @@ func TestRun_ConfirmAllCleanMatchRules(t *testing.T) {
 			fh := newFakeHardcover()
 			tt.setup(fh)
 			store := newTestStore(t)
-			res := runMode(t, "confirm_all", []audible.LibraryItem{tt.item}, fh, store, &fakeNotifier{})
+			res := runMode(t, "confirm_unsure", []audible.LibraryItem{tt.item}, fh, store, &fakeNotifier{})
 			synced := len(fh.inserted) == 1
 			if synced != tt.wantSync {
 				t.Errorf("synced = %v (%+v), want %v", synced, res, tt.wantSync)
@@ -152,7 +178,7 @@ func TestRun_ConfirmAllCleanMatchRules(t *testing.T) {
 	}
 }
 
-func TestRun_ConfirmAllLooseMatchWaits(t *testing.T) {
+func TestRun_ConfirmUnsureLooseMatchWaits(t *testing.T) {
 	// Above the user's own Loose confidence but below Strict: not clean.
 	fh := newFakeHardcover()
 	fh.searchResults["Dune Frank Herbert"] = []hardcover.SearchResult{{ID: 10, Title: "Dune Messiah", AuthorNames: []string{"Frank Herbert"}}}
@@ -161,7 +187,7 @@ func TestRun_ConfirmAllLooseMatchWaits(t *testing.T) {
 	res, err := Run(context.Background(), Deps{
 		Audible:   &fakeAudible{items: []audible.LibraryItem{{ASIN: "B1", Title: "Dune", Author: "Frank Herbert", IsFinished: true, PercentComplete: 100}}},
 		Hardcover: fh, Store: store, Notifier: &fakeNotifier{},
-		MatchConfidence: 0.55, SyncMode: ModeConfirmAll,
+		MatchConfidence: 0.55, SyncMode: ModeConfirmUnsure,
 	})
 	if err != nil {
 		t.Fatal(err)

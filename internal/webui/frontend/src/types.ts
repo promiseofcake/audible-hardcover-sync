@@ -44,7 +44,7 @@ export interface Preferences {
   syncInterval: string
   matchConfidence: 'strict' | 'medium' | 'loose'
   publicUrl: string
-  syncMode: 'all' | 'skip_shared' | 'confirm_shared' | 'confirm_all'
+  syncMode: 'all' | 'skip_shared' | 'confirm_shared' | 'confirm_unsure' | 'confirm_all'
   reviewNotify: 'after_sync' | 'daily' | 'weekly' | 'off'
   finishedNotify: 'on' | 'off'
 }

@@ -258,14 +258,16 @@ Preferences → Which books to sync**:
 | Sync everything | sync | sync |
 | Skip shared books | sync | left out, no messages |
 | Confirm shared books (default) | sync | wait on the Review page |
+| Confirm unsure books | sync when the match is clean, otherwise wait on the Review page | wait on the Review page |
 | Confirm every book | wait on the Review page | wait on the Review page |
 
-Under **Confirm every book**, a book whose match is clean doesn't wait: it
-syncs like any other. Clean means Hardcover has an audiobook edition of it
+Under **Confirm unsure books**, your own book doesn't wait when its match
+is clean: it syncs like any other. **Confirm every book** holds every book,
+clean or not. Clean means Hardcover has an audiobook edition of it
 found by its ASIN, its Audible link or its ISBN, or by a Strict title and
 author match (0.95), or on the book you matched it to yourself. Up to 25
 waiting books are looked up per sync. Shared books always wait under the
-two Confirm modes.
+Confirm modes.
 
 Audible marks books shared from another account, but not whose they are,
 so "shared" means any book shared into yours. Upgrading switches to
