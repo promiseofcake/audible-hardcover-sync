@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	gosync "sync"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
 	"github.com/kbuechl/audible-hardcover-sync/internal/state"
@@ -37,6 +38,12 @@ type Server struct {
 	testURL func(string) error
 
 	version string
+
+	// importJobs holds each ASIN's running or uncollected Audible import.
+	importJobs gosync.Map
+	// bookOps marks a book busy with an import, a match, a Not wanted or a
+	// dismiss, so conflicting changes to one book don't run at once.
+	bookOps gosync.Map
 }
 
 // WithVersion sets the build version reported by /api/status.
@@ -55,6 +62,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/unmatched/{asin}", s.handleAPIUnmatchedDetail)
 	mux.HandleFunc("GET /api/search", s.handleAPISearch)
 	mux.HandleFunc("POST /api/resolve", s.handleAPIResolve)
+	mux.HandleFunc("POST /api/audible-import", s.handleAudibleImport)
+	mux.HandleFunc("GET /api/editions/missing", s.handleMissingEditions)
+	mux.HandleFunc("POST /api/editions/{asin}/dismiss", s.handleDismissEdition)
 	if s.svc != nil {
 		s.registerServiceRoutes(mux)
 	}
@@ -69,6 +79,9 @@ type unmatchedBookDTO struct {
 	Status          string  `json:"status"`
 	PercentComplete float64 `json:"percentComplete"`
 	CoverURL        string  `json:"coverUrl,omitempty"`
+	// ImportPending means an Audible import started and Hardcover was
+	// still fetching it. Only the detail endpoint sets it.
+	ImportPending bool `json:"importPending,omitempty"`
 }
 
 func toUnmatchedBookDTO(bs state.BookState) unmatchedBookDTO {
@@ -121,7 +134,14 @@ func (s *Server) handleAPIUnmatchedDetail(w http.ResponseWriter, r *http.Request
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, toUnmatchedBookDTO(*bs))
+	dto := toUnmatchedBookDTO(*bs)
+	pending, err := s.store.PendingImport(asin)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	dto.ImportPending = pending != nil
+	writeJSON(w, http.StatusOK, dto)
 }
 
 type searchResultDTO struct {
@@ -198,6 +218,12 @@ func (s *Server) handleAPIResolve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "asin and hardcoverBookId are required", http.StatusBadRequest)
 		return
 	}
+	release, busy := s.claimBook(req.ASIN, "match")
+	if busy != "" {
+		http.Error(w, busyError(busy).Error(), http.StatusConflict)
+		return
+	}
+	defer release()
 
 	// Deliberately do NOT carry forward existing Status/PercentComplete
 	// here. Status is left at its zero value ("") so that sync.Run's

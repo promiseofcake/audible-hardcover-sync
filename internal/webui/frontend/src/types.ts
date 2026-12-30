@@ -5,6 +5,8 @@ export interface UnmatchedBook {
   status: string
   percentComplete: number
   coverUrl?: string
+  // An Audible import started and Hardcover was still fetching it.
+  importPending?: boolean
 }
 
 export interface SearchResultItem {
@@ -65,4 +67,32 @@ export interface ReviewItem {
 export interface RemovePreview {
   deletes: string[]
   alsoDeletes: string[]
+  // Names this plan; Remove needs it back and refuses a changed plan.
+  token: string
+}
+
+export interface MissingEdition {
+  asin: string
+  title: string
+  author: string
+  coverUrl?: string
+  hardcoverBookId: number
+  slug?: string
+  // True when Hardcover has an audiobook edition that isn't linked to this
+  // Audible book, false when it has none.
+  hasAudiobook: boolean
+  importPending?: boolean
+}
+
+export interface AudibleImportResult {
+  // 'elsewhere': Hardcover put the import on another book or a non-audio
+  // edition; nothing was matched, and message says what happened.
+  status: 'added' | 'pending' | 'elsewhere'
+  message?: string
+  // Names a pending import; checks send it back.
+  operationId?: string
+  hardcoverBookId?: number
+  editionId?: number
+  slug?: string
+  linked?: boolean
 }

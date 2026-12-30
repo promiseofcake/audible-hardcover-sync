@@ -1,4 +1,4 @@
-import type { UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
+import type { AudibleImportResult, MissingEdition, UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
 
 async function fetchOK(input: RequestInfo, init?: RequestInit): Promise<Response> {
   const res = await fetch(input, init)
@@ -41,6 +41,36 @@ export async function resolveMatch(asin: string, hardcoverBookId: number): Promi
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ asin, hardcoverBookId }),
   })
+}
+
+// importFromAudible asks Hardcover to import the Audible audiobook into its
+// catalog, onto hardcoverBookId when given. check only reads where an
+// earlier import stands.
+export async function importFromAudible(
+  asin: string,
+  hardcoverBookId?: number,
+  check = false,
+  operationId?: string,
+): Promise<AudibleImportResult> {
+  return fetchJSON('/api/audible-import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ asin, hardcoverBookId, check, operationId }),
+  })
+}
+
+export function fetchMissingEditions(): Promise<MissingEdition[]> {
+  return fetchJSON('/api/editions/missing')
+}
+
+export async function dismissMissingEdition(asin: string): Promise<void> {
+  await fetchOK(`/api/editions/${encodeURIComponent(asin)}/dismiss`, { method: 'POST' })
+}
+
+// hardcoverBookUrl is the book's page on hardcover.app, where a librarian
+// fix can be reported.
+export function hardcoverBookUrl(slug: string): string {
+  return `https://hardcover.app/books/${encodeURIComponent(slug)}`
 }
 
 function send(method: string, url: string, body?: unknown): Promise<Response> {
@@ -125,6 +155,6 @@ export function previewRemove(asin: string): Promise<RemovePreview> {
   return fetchJSON(`/api/review/${encodeURIComponent(asin)}/remove`)
 }
 
-export async function removeFromHardcover(asin: string): Promise<void> {
-  await send('POST', `/api/review/${encodeURIComponent(asin)}/remove`)
+export async function removeFromHardcover(asin: string, token: string): Promise<void> {
+  await send('POST', `/api/review/${encodeURIComponent(asin)}/remove`, { token })
 }

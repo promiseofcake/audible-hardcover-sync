@@ -41,7 +41,10 @@ type Service interface {
 	// list should hide (Not wanted, or held under the current mode).
 	HiddenFromMatches(asins []string) (map[string]bool, error)
 	PreviewRemove(ctx context.Context, asin string) (app.RemovePreview, error)
-	Remove(ctx context.Context, asin string) error
+	// Exclusive runs fn while no sync can run, or returns
+	// app.ErrSyncRunning when one is running.
+	Exclusive(ctx context.Context, fn func() error) error
+	Remove(ctx context.Context, asin, token string) error
 }
 
 // WithService adds the setup, sync and notification endpoints, and makes

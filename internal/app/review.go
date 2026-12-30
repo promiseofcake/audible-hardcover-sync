@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -140,6 +142,14 @@ type hardcoverRemover interface {
 	ClearReadFinishDate(ctx context.Context, readID int64) error
 }
 
+// ErrRemovePlanChanged means what Remove would do now differs from what
+// the confirm dialog showed, or no plan was confirmed: nothing was deleted.
+var ErrRemovePlanChanged = errors.New("what Remove would delete has changed since you looked: open Remove again")
+
+// ErrNotSyncing means the book isn't set to sync, so Remove doesn't apply
+// (a book already removed is Not wanted).
+var ErrNotSyncing = errors.New("this book isn't set to sync, so there's nothing to remove")
+
 func (a *App) remover() (hardcoverRemover, error) {
 	if a.removeHC != nil {
 		return a.removeHC, nil
@@ -153,27 +163,61 @@ func (a *App) remover() (hardcoverRemover, error) {
 
 // RemovePreview tells the user what Remove will take off Hardcover:
 // Deletes is what the sync wrote, AlsoDeletes is data the user added
-// themselves that goes with it.
+// themselves that goes with it. Token names the plan it describes; Remove
+// only acts on a matching token.
 type RemovePreview struct {
 	Deletes     []string
 	AlsoDeletes []string
+	Token       string
 }
 
-// actionsFor returns the logged writes for asin, or ErrNothingToRemove.
-func (a *App) actionsFor(asin string) ([]state.SyncAction, error) {
+// removePlan is what Remove would do for one book now: undo these logged
+// writes. Its token binds a confirm to the plan the user was shown.
+type removePlan struct {
+	asin string
+	acts []state.SyncAction
+}
+
+func (p removePlan) token() string {
+	h := sha256.New()
+	fmt.Fprint(h, p.asin)
+	for _, act := range p.acts {
+		fmt.Fprintf(h, "|%d:%s:%d", act.ID, act.Kind, act.UserBookID)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// planRemove works out what Remove would do for asin. It checks the local
+// record before anything else: the book must be in the library, set to
+// sync and have writes the sync logged. Remove only ever undoes the
+// sync's own writes, so a book it never wrote, an unknown book, or one
+// already removed (Not wanted, log cleared) is refused before Hardcover is
+// read or changed.
+func (a *App) planRemove(asin string) (removePlan, error) {
+	rb, err := a.store.ReviewBook(asin)
+	if err != nil {
+		return removePlan{}, err
+	}
+	if rb == nil {
+		return removePlan{}, fmt.Errorf("remove: %w %q", state.ErrUnknownASIN, asin)
+	}
+	if rb.Decision != state.DecisionSync {
+		return removePlan{}, ErrNotSyncing
+	}
 	acts, err := a.store.Actions(asin)
 	if err != nil {
-		return nil, err
+		return removePlan{}, err
 	}
 	if len(acts) == 0 {
-		return nil, ErrNothingToRemove
+		return removePlan{}, ErrNothingToRemove
 	}
-	return acts, nil
+	return removePlan{asin: asin, acts: acts}, nil
 }
 
-// PreviewRemove describes what Remove(asin) would delete.
+// PreviewRemove describes what Remove(asin) would delete, with the token
+// to confirm it.
 func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, error) {
-	acts, err := a.actionsFor(asin)
+	plan, err := a.planRemove(asin)
 	if err != nil {
 		return RemovePreview{}, err
 	}
@@ -181,16 +225,16 @@ func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, er
 	if err != nil {
 		return RemovePreview{}, err
 	}
-	p := RemovePreview{Deletes: []string{}, AlsoDeletes: []string{}}
+	p := RemovePreview{Deletes: []string{}, AlsoDeletes: []string{}, Token: plan.token()}
 	var insert *state.SyncAction
-	for i := len(acts) - 1; i >= 0; i-- {
-		switch acts[i].Kind {
+	for i := len(plan.acts) - 1; i >= 0; i-- {
+		switch plan.acts[i].Kind {
 		case state.ActionReadStarted:
 			p.Deletes = append(p.Deletes, "the re-listen read the sync started")
 		case state.ActionPromoted:
-			p.Deletes = append(p.Deletes, "the reads the sync added, and moves the book back to "+statusName(acts[i].PrevStatusID))
+			p.Deletes = append(p.Deletes, "the reads the sync added, and moves the book back to "+statusName(plan.acts[i].PrevStatusID))
 		case state.ActionInserted:
-			insert = &acts[i]
+			insert = &plan.acts[i]
 		}
 	}
 	// Only deleting the whole entry takes the user's own data with it.
@@ -203,7 +247,7 @@ func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, er
 	}
 	// The insert is the oldest action, so it is listed last.
 	p.Deletes = append(p.Deletes, "the book from your Hardcover library")
-	p.AlsoDeletes = userData(acts, d)
+	p.AlsoDeletes = userData(plan.acts, d)
 	return p, nil
 }
 
@@ -247,27 +291,35 @@ func userData(acts []state.SyncAction, d *hardcover.UserBookDetails) []string {
 	return out
 }
 
-// Remove undoes the sync's logged Hardcover writes for asin, newest first,
-// then forgets them and the book's sync state and marks it Not wanted so
-// the next sync leaves it alone. Rows already gone on Hardcover count as removed. A Hardcover
-// error stops the walk and keeps the log and decision, so Remove can be
-// retried.
-func (a *App) Remove(ctx context.Context, asin string) error {
-	if !a.running.TryLock() {
-		return ErrSyncRunning
+// Remove carries out the plan PreviewRemove showed, named by token, and
+// nothing else: when the plan has changed it returns ErrRemovePlanChanged
+// and changes nothing. It undoes the sync's logged writes, newest first,
+// then forgets the log and the book's sync state and marks it Not wanted,
+// so a second Remove is refused instead of doing more. When a sync is
+// running, it waits up to 20s for it to finish first. Rows already gone on
+// Hardcover count as removed. A Hardcover error stops the walk and keeps
+// the log and decision, so Remove can be retried.
+func (a *App) Remove(ctx context.Context, asin, token string) error {
+	// A running sync may write this book's entry, so wait a little for it
+	// to end rather than racing it; the web request can't wait long.
+	if err := a.waitForSyncUpTo(ctx, maxRequestSyncWait); err != nil {
+		return err
 	}
 	defer a.running.Unlock()
 
-	acts, err := a.actionsFor(asin)
+	plan, err := a.planRemove(asin)
 	if err != nil {
 		return err
+	}
+	if token == "" || plan.token() != token {
+		return ErrRemovePlanChanged
 	}
 	hc, err := a.remover()
 	if err != nil {
 		return err
 	}
-	for i := len(acts) - 1; i >= 0; i-- {
-		if err := undo(ctx, hc, acts[i]); err != nil {
+	for i := len(plan.acts) - 1; i >= 0; i-- {
+		if err := undo(ctx, hc, plan.acts[i]); err != nil {
 			return fmt.Errorf("remove %q from Hardcover: %w", asin, err)
 		}
 	}

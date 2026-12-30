@@ -3,6 +3,7 @@ package webui
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/app"
@@ -96,6 +97,14 @@ func (s *Server) handleReviewDecision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	for _, asin := range req.ASINs {
+		release, busy := s.claimBook(asin, "decision")
+		if busy != "" {
+			writeError(w, http.StatusConflict, busyError(busy))
+			return
+		}
+		defer release()
+	}
 	err := s.svc.SetReviewDecision(req.ASINs, d)
 	if errors.Is(err, state.ErrUnknownASIN) {
 		writeError(w, http.StatusBadRequest, err)
@@ -111,13 +120,17 @@ func (s *Server) handleReviewDecision(w http.ResponseWriter, r *http.Request) {
 type removePreviewDTO struct {
 	Deletes     []string `json:"deletes"`
 	AlsoDeletes []string `json:"alsoDeletes"`
+	// Token names this plan; Remove needs it back to act.
+	Token string `json:"token"`
 }
 
 // removeStatus maps a Remove error to an HTTP status.
 func removeStatus(err error) int {
 	switch {
-	case errors.Is(err, app.ErrNothingToRemove):
+	case errors.Is(err, app.ErrNothingToRemove), errors.Is(err, state.ErrUnknownASIN):
 		return http.StatusNotFound
+	case errors.Is(err, app.ErrRemovePlanChanged), errors.Is(err, app.ErrNotSyncing):
+		return http.StatusConflict
 	case errors.Is(err, app.ErrSyncRunning):
 		return http.StatusConflict
 	}
@@ -135,7 +148,7 @@ func (s *Server) handleRemovePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, removeStatus(err), err)
 		return
 	}
-	dto := removePreviewDTO{Deletes: p.Deletes, AlsoDeletes: p.AlsoDeletes}
+	dto := removePreviewDTO{Deletes: p.Deletes, AlsoDeletes: p.AlsoDeletes, Token: p.Token}
 	if dto.Deletes == nil {
 		dto.Deletes = []string{}
 	}
@@ -151,7 +164,17 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errInvalidASIN)
 		return
 	}
-	if err := s.svc.Remove(r.Context(), asin); err != nil {
+	// The confirm carries the token of the plan the dialog showed.
+	var req struct {
+		Token string `json:"token"`
+	}
+	if r.ContentLength != 0 {
+		if !decode(w, r, &req) {
+			return
+		}
+	}
+	if err := s.svc.Remove(r.Context(), asin, req.Token); err != nil {
+		slog.Warn("remove from hardcover failed", "asin", asin, "reason", err.Error())
 		writeError(w, removeStatus(err), err)
 		return
 	}

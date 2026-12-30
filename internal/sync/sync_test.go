@@ -40,6 +40,9 @@ type fakeHardcover struct {
 	searchResults      map[string][]hardcover.SearchResult
 	audioEditionByBook map[int64]int64 // bookID → edition_id returned by FindDefaultEdition
 	searchErr          error
+	searched           []string                     // SearchBooks queries, in order
+	defaultEditionErr  error                        // returned by FindDefaultEdition when set
+	identifierLookups  int                          // FindBookByISBN calls
 	userBooks          map[int64]hardcover.UserBook // pre-seeded cache for FetchUserBooks
 	inserted           map[int64]upsertCall         // bookID → call
 	upsertErr          error
@@ -115,10 +118,11 @@ func newFakeHardcover() *fakeHardcover {
 }
 
 func (f *fakeHardcover) FindBookByISBN(ctx context.Context, isbn, asin string) (hardcover.BookMatch, bool, error) {
+	f.identifierLookups++
 	id, ok := f.byISBN[isbn]
 	if !ok || isbn == "" {
 		if aid, aok := f.byASIN[asin]; aok && asin != "" {
-			return hardcover.BookMatch{BookID: aid}, true, nil
+			return hardcover.BookMatch{BookID: aid, Audiobook: true, ASINLinked: true}, true, nil
 		}
 		return hardcover.BookMatch{}, false, nil
 	}
@@ -130,6 +134,7 @@ func (f *fakeHardcover) FindBookByISBN(ctx context.Context, isbn, asin string) (
 }
 
 func (f *fakeHardcover) SearchBooks(ctx context.Context, query string, perPage int) ([]hardcover.SearchResult, error) {
+	f.searched = append(f.searched, query)
 	if f.searchErr != nil {
 		return nil, f.searchErr
 	}
@@ -164,11 +169,14 @@ func (f *fakeHardcover) read(id, userBookID int64) hardcover.Read {
 	return r
 }
 
-func (f *fakeHardcover) FindDefaultEdition(ctx context.Context, bookID int64) (*int64, error) {
-	if ed, ok := f.audioEditionByBook[bookID]; ok {
-		return int64Ptr(ed), nil
+func (f *fakeHardcover) FindDefaultEdition(ctx context.Context, bookID int64) (hardcover.BookMatch, error) {
+	if f.defaultEditionErr != nil {
+		return hardcover.BookMatch{}, f.defaultEditionErr
 	}
-	return nil, nil // tests don't need edition resolution
+	if ed, ok := f.audioEditionByBook[bookID]; ok {
+		return hardcover.BookMatch{BookID: bookID, EditionID: int64Ptr(ed), Audiobook: true}, nil
+	}
+	return hardcover.BookMatch{BookID: bookID}, nil // tests don't need edition resolution
 }
 
 func (f *fakeHardcover) FindAudioEdition(ctx context.Context, bookID int64) (*int64, error) {

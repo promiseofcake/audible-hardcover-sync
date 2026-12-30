@@ -31,6 +31,11 @@
   Currently Reading.
 - **Matches it can't make alone wait for you.** The web UI suggests the
   likeliest Hardcover book; confirm it in one tap, on desktop or phone.
+- **Missing audiobooks can be added from Audible.** When Hardcover has no
+  audiobook edition for a book, or hasn't linked it to your Audible copy,
+  one tap has Hardcover import it from Audible as an edition of that book.
+  A book that isn't on Hardcover at all can be added from Matches. See
+  [Adding from Audible](#adding-from-audible).
 - **Choose which books sync.** On a shared Audible account, other
   people's books don't have to land on your shelves. Sync everything, skip
   shared books, or review them first on the Review page.
@@ -80,6 +85,7 @@ title-and-author search, and writes the result. See
   | `read:library` | Checking what's already on your shelf, including private entries |
   | `read:me:content` | Showing your username on the Setup page |
   | `write:library` | Adding books and updating status and reading progress |
+  | `write:catalog:append` | Optional: [adding audiobooks from Audible](#adding-from-audible) to Hardcover's catalog |
 
 ## Quick start
 
@@ -163,6 +169,7 @@ optional environment variables, set in `.env` or the service's
 |---|---|---|
 | `HARDCOVER_API_TOKEN` | | Your Hardcover API token, instead of setting it in the UI. When set, the UI can't change it. |
 | `CREDENTIALS_KEY` | | Opt-in: a passphrase that encrypts the saved Audible login and Hardcover token (AES-256-GCM). See [Credentials](#credentials). |
+| `LOG_LEVEL` | | Set to `debug` to log every Hardcover request and retry. |
 
 Everything the tool saves (`state.db`, `credentials.json` and
 `hardcover-token`) goes in the `/data` volume. To change the web UI's port, change the host side of the
@@ -274,6 +281,10 @@ wanted**, with title search and select-all for bulk choices.
   sync doesn't add it again; set it back to Sync to re-add it. If your own rating, review, notes or reads would go too, the
   confirmation says so before anything is deleted. Anything you added on
   Hardcover yourself is otherwise left alone.
+  Remove only undoes writes the sync logged: a book that was already on
+  your Hardcover shelf, or synced before the log existed, has no Remove.
+  It does exactly what the confirmation showed; if the book's log changed
+  in between, nothing is deleted and you're asked to open Remove again.
 
 Your decisions survive **Reset sync history**.
 
@@ -281,6 +292,57 @@ Under **Notifications → Books waiting for review**, pick how often to hear
 about waiting books: after each sync (default), once a day, once a week or
 Off. Each book is mentioned once, and a message always covers all new
 waiting books at once.
+
+## Adding from Audible
+
+Hardcover's catalog is edited by its users, and many audiobooks are
+missing, or are there without the Audible ASIN that would let the sync
+match them exactly. Hardcover can import an audiobook from Audible
+itself, with its title, narrators, length and cover, and the web UI
+offers that import in two places. Nothing is added unless you press the
+button: the import changes Hardcover's shared catalog, not just your
+library.
+
+- **Editions** lists synced books whose audiobook edition is missing on
+  Hardcover, or isn't linked to your Audible copy. Books synced before this
+  version are checked a few at a time, 10 per sync, and books still
+  missing one are checked again weekly, since anyone can add it. **Add from Audible**
+  imports the audiobook as an edition of the book it's matched to, next to
+  its ebook and print editions. **View on Hardcover** opens the book, where
+  you can report anything else that's wrong (authors, duplicates) for a
+  librarian to fix. **Dismiss** hides a book from the list.
+- **Matches** offers **Add to Hardcover from Audible** under the search
+  results for a book that isn't on Hardcover. If Hardcover has exactly one
+  book with the same title and author, the audiobook is added to that book
+  instead of as a new one. A subtitle like "A Novel" doesn't count as a
+  difference, but "The Graphic Novel" does, and a book Audible lists no
+  author for is never attached automatically. The book is matched to the
+  result and syncs on the next run.
+
+The server always chooses which Hardcover book the audiobook is added to,
+and never imports one book twice at once. An import that takes a while
+shows **Check again**, which reads its status without importing again,
+against the same book, even after a reload. No sync runs during an
+import. Each book is imported once and then leaves Editions, even if Hardcover reuses an existing edition without linking it
+to the ASIN; the match is still saved, and **View on Hardcover** is where
+to report the missing link. Your Hardcover entry for a book keeps its
+current edition, except a Want to Read entry, which moves to the linked
+audiobook edition when you start listening.
+
+The web UI refuses import requests made by other sites' pages, so a page
+you visit can't use your token to write to Hardcover.
+
+To try this before it's released, use the image built from the
+`hardcover-metadata` branch, `ghcr.io/<owner>/audible-hardcover-sync:hardcover-metadata`,
+where `<owner>` is the account whose Actions built it. A package pushed
+from a fork starts out private: pull it after `docker login ghcr.io` with
+a token that can read packages. Point it at a copy of your `/data` folder
+to keep your current install's state as it is.
+
+The import needs a token with the `write:catalog:append` scope, which the
+**E-reader / sync client** preset may not include. Without it the button
+says so and nothing changes; create a token that adds that scope and save
+it under Setup.
 
 ## Finished books
 
@@ -291,10 +353,17 @@ Finished books**.
 
 ## Sync behavior
 
-- **Matching priority.** The sync matches on ISBN/ASIN exactly first, then
-  falls back to a confidence-scored fuzzy title/author match. The fuzzy
-  threshold is set under **Setup → Preferences**: Strict (0.95, default),
-  Medium (0.75) or Loose (0.55).
+- **Matching priority.** The sync matches on ISBN/ASIN exactly first,
+  checking both Hardcover's edition records and its Audible links, and
+  keeps the audiobook edition that carries the ASIN. Otherwise it falls
+  back to a confidence-scored fuzzy match, searching Hardcover by title
+  and author, then by title alone. Every listed author counts. A subtitle
+  like "A Novel" on one side only doesn't count against a match; one that
+  names something else, like "The Complete Trilogy", does, and two books
+  with the same series prefix and different subtitles don't match. The fuzzy threshold is set under
+  **Setup → Preferences**: Strict (0.95, default), Medium (0.75) or Loose
+  (0.55). The edition chosen for each book is remembered, including books
+  matched by hand.
 - **Existing entries only move forward.** If a book is already in your
   Hardcover library, its status is never downgraded and Read or Did Not
   Finish entries keep their status:
