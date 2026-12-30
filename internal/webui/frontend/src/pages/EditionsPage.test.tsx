@@ -61,6 +61,6 @@ describe('EditionsPage', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Dismiss' }))
     expect(dismiss).toHaveBeenCalledWith('B08GB58KD5')
-    expect(await screen.findByText('Every synced book has its audiobook edition on Hardcover.')).toBeInTheDocument()
+    expect(await screen.findByText(/No books are missing their audiobook edition so far/)).toBeInTheDocument()
   })
 })

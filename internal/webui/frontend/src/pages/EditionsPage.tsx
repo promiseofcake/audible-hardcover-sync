@@ -65,7 +65,10 @@ export default function EditionsPage() {
       )}
       {loading && <p className="text-muted text-sm">Loading…</p>}
       {!loading && books.length === 0 && error === null && (
-        <Notice kind="info">Every synced book has its audiobook edition on Hardcover.</Notice>
+        <Notice kind="info">
+          No books are missing their audiobook edition so far. Older books are checked about 10 per sync, so more can
+          show up here after the next few syncs.
+        </Notice>
       )}
 
       <ul className="flex flex-col gap-3">

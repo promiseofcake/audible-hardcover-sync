@@ -1,5 +1,8 @@
 package state
 
+// Test hooks: tests in other packages (sync, app) need these, so they
+// can't live in a _test.go file. Nothing outside tests calls them.
+
 import (
 	"fmt"
 	"time"
