@@ -134,7 +134,6 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 			return nil
 		}
 		defer release()
-		_ = s.store.SetImportMessage(it.ASIN, "")
 		// Look again: the book may have changed while the import waited.
 		if !s.importStillWanted(it, retry, finish) {
 			handled = true
@@ -162,6 +161,12 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 				body = fail(http.StatusConflict, "this book's match changed after it was queued, so nothing was imported: press Add again")
 			}
 		default:
+			// Say what is happening now, in place of any earlier wait.
+			msg := "Sending it to Hardcover"
+			if p, err := s.store.PendingImport(it.ASIN); err == nil && p != nil {
+				msg = "Checking with Hardcover"
+			}
+			_ = s.store.SetImportMessage(it.ASIN, msg)
 			actx, cancel := context.WithTimeout(ctx, importAttemptLimit)
 			defer cancel()
 			_, body = s.importAudible(actx, audibleImportRequest{ASIN: it.ASIN, HardcoverBookID: it.BookID})
@@ -173,6 +178,9 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 	} else {
 		// One worker means imports never wait on each other; a sync only
 		// delays them. Wait it out however long it runs.
+		if s.svc.Syncing() {
+			_ = s.store.SetImportMessage(it.ASIN, "Waiting for the sync to finish")
+		}
 		for {
 			err := s.svc.Exclusive(ctx, run)
 			if errors.Is(err, app.ErrSyncRunning) && ctx.Err() == nil {

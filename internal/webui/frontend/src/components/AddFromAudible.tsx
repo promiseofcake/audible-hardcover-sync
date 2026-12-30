@@ -84,36 +84,57 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded }
     }
   }
 
-  let waiting = 'Waiting to be added from Audible'
-  if (item?.position) waiting += ` (#${item.position} in line)`
-  if (item?.message) waiting = item.message
+  // What the row says about the book's import: a short label in a pill,
+  // and a line with the detail.
+  let label_: string | null = null
+  let detail: string | undefined
+  let tone: 'busy' | 'ok' = 'busy'
+  switch (item?.status) {
+    case 'queued':
+      label_ = item.position ? `Waiting to add · #${item.position} in line` : 'Waiting to add'
+      detail = item.message
+      break
+    case 'checking':
+      label_ = 'Sent to Hardcover'
+      detail = item.message ?? 'Checking again shortly'
+      break
+    case 'running':
+      label_ = 'Adding from Audible'
+      detail = item.message
+      break
+    case 'done':
+      label_ = 'Added to Hardcover'
+      tone = 'ok'
+      if (item.linked === false) detail = "Hardcover didn't link it to the Audible book"
+      break
+  }
+
+  const wide = label_ !== null || error !== null || item?.status === 'failed' || item?.status === 'elsewhere'
 
   return (
-    <div className="flex flex-col gap-2 items-start">
+    // With a status or a message the row takes a line of its own, so the
+    // buttons next to it wrap below rather than off a narrow screen.
+    <div className={`flex flex-col gap-2 items-start min-w-0 ${wide ? 'basis-full' : ''}`}>
+      {label_ !== null && (
+        <div role="status" className="flex flex-col gap-1 min-w-0">
+          <span
+            className={`inline-flex items-center gap-2 self-start rounded-full border px-3 py-1 text-sm font-semibold ${
+              tone === 'ok' ? 'border-pine bg-pine-soft text-pine-text' : 'border-line bg-paper text-ink'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`size-2 rounded-full ${tone === 'ok' ? 'bg-pine' : 'bg-pine animate-pulse'}`}
+            />
+            {label_}
+          </span>
+          {detail && <span className="text-sm text-muted break-words">{detail}.</span>}
+        </div>
+      )}
       {item?.status === 'queued' && (
-        <>
-          <p className="text-sm text-muted" role="status">
-            {waiting}.
-          </p>
-          <Button kind="secondary" busy={busy} onClick={cancel}>
-            Don't add
-          </Button>
-        </>
-      )}
-      {item?.status === 'checking' && (
-        <p className="text-sm text-muted" role="status">
-          Sent to Hardcover. {item.message ? `${item.message}; ` : ''}checking again shortly.
-        </p>
-      )}
-      {item?.status === 'running' && (
-        <p className="text-sm text-muted" role="status">
-          {item.message ? `Adding it from Audible. ${item.message}.` : 'Adding it from Audible…'}
-        </p>
-      )}
-      {item?.status === 'done' && (
-        <p className="text-sm text-pine" role="status">
-          {item.linked === false ? "Added to Hardcover, but Hardcover didn't link it to the Audible book." : 'Added to Hardcover.'}
-        </p>
+        <Button kind="secondary" busy={busy} onClick={cancel}>
+          Don't add
+        </Button>
       )}
       {!isActive(item) && item?.status !== 'done' && (
         <Button kind="secondary" busy={busy} onClick={add}>

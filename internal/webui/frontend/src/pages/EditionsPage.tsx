@@ -14,6 +14,12 @@ interface EditionsPageProps {
   onLoaded?: (count: number) => void
 }
 
+// importActive reports whether an import of the book is waiting, sent or
+// running, when Dismiss isn't offered.
+function importActive(status: string | undefined): boolean {
+  return status === 'queued' || status === 'checking' || status === 'running'
+}
+
 function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`
 }
@@ -190,7 +196,7 @@ export default function EditionsPage({ reloadKey = 0, onLoaded }: EditionsPagePr
 
       <ul className="flex flex-col gap-3">
         {books.map((book) => (
-          <li key={book.asin} className="bg-panel border border-line rounded-xl p-4 flex gap-4 items-start">
+          <li key={book.asin} className="bg-panel border border-line rounded-xl p-4 flex gap-4 items-start min-w-0">
             <CoverThumb title={book.title || book.asin} coverUrl={book.coverUrl} />
             <div className="min-w-0 flex-1 flex flex-col gap-3">
               <div>
@@ -202,7 +208,7 @@ export default function EditionsPage({ reloadKey = 0, onLoaded }: EditionsPagePr
                     : 'Hardcover has no audiobook edition of this book.'}
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2 items-start">
+              <div className="flex flex-wrap gap-2 items-start min-w-0">
                 <AddFromAudible
                   asin={book.asin}
                   hardcoverBookId={book.hardcoverBookId}
@@ -219,9 +225,11 @@ export default function EditionsPage({ reloadKey = 0, onLoaded }: EditionsPagePr
                     View on Hardcover
                   </a>
                 )}
-                <Button kind="secondary" onClick={() => handleDismiss(book)}>
-                  Dismiss
-                </Button>
+                {!importActive(queue?.byAsin.get(book.asin)?.status) && (
+                  <Button kind="secondary" onClick={() => handleDismiss(book)}>
+                    Dismiss
+                  </Button>
+                )}
               </div>
             </div>
           </li>

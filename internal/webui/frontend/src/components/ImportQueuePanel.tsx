@@ -64,12 +64,12 @@ export default function ImportQueuePanel() {
   ].filter(Boolean)
 
   return (
-    <section className="bg-panel border border-line rounded-xl p-4 sm:p-5 mb-8" aria-label="Imports from Audible">
+    <section className="bg-panel border border-line rounded-xl p-4 sm:p-5 mb-8 min-w-0" aria-label="Imports from Audible">
       <div className="flex items-baseline justify-between gap-3 flex-wrap mb-3">
         <h2 className="font-serif font-semibold text-lg">
           {active ? `Importing audiobooks: ${processed} of ${total} processed` : `Finished importing ${total} ${total === 1 ? 'audiobook' : 'audiobooks'}`}
         </h2>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {queue.queued > 0 && (
             <Button kind="secondary" busy={busy} onClick={stopWaiting}>
               Stop waiting imports

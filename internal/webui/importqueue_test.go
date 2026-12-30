@@ -542,3 +542,29 @@ func TestImportQueue_PlacesCountSentChecksAhead(t *testing.T) {
 		t.Errorf("queue = %+v, want the check unnumbered and the next import #2", q)
 	}
 }
+
+// messageImporter records the queue item's message while the import runs.
+type messageImporter struct {
+	fakeImporter
+	store *state.Store
+	seen  string
+}
+
+func (m *messageImporter) ImportAudible(ctx context.Context, asin string, bookID *int64) (hardcover.AudibleImport, error) {
+	if it, _ := m.store.QueuedImport(asin); it != nil {
+		m.seen = it.Status + ": " + it.Message
+	}
+	return hardcover.AudibleImport{BookID: 10, EditionID: 55, Linked: true}, nil
+}
+
+func TestImportQueue_RunningImportSaysWhatItDoes(t *testing.T) {
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
+	imp := &messageImporter{store: store}
+	srv := New(store, imp)
+	postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	drain(srv)
+	if imp.seen != "running: Sending it to Hardcover" {
+		t.Errorf("while sending: %q, want running with a message", imp.seen)
+	}
+}

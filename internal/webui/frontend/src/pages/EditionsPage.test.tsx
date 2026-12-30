@@ -106,3 +106,19 @@ describe('EditionsPage', () => {
     expect(onLoaded).toHaveBeenLastCalledWith(0)
   })
 })
+
+describe('EditionsPage while importing', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('offers no Dismiss while the book is being added', async () => {
+    vi.spyOn(api, 'fetchMissingEditions').mockResolvedValue([dune])
+    vi.spyOn(api, 'fetchImportQueue').mockResolvedValue(queueOf([{ ...item, status: 'running', message: 'Sending it to Hardcover' }]))
+    renderPage()
+    expect(await screen.findByText('Adding from Audible')).toBeInTheDocument()
+    expect(screen.getByText('Sending it to Hardcover.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'View on Hardcover' })).toBeInTheDocument()
+  })
+})

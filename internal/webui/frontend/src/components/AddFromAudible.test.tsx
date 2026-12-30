@@ -39,9 +39,9 @@ describe('AddFromAudible', () => {
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Add from Audible' }))
     expect(imp).toHaveBeenCalledWith('B08GB58KD5', 10)
-    expect(await screen.findByText('Waiting to be added from Audible (#3 in line).')).toBeInTheDocument()
-    expect(await screen.findByText('Adding it from Audible…', {}, { timeout: 5000 })).toBeInTheDocument()
-    expect(await screen.findByText('Added to Hardcover.', {}, { timeout: 5000 })).toBeInTheDocument()
+    expect(await screen.findByText('Waiting to add · #3 in line')).toBeInTheDocument()
+    expect(await screen.findByText('Adding from Audible', {}, { timeout: 5000 })).toBeInTheDocument()
+    expect(await screen.findByText('Added to Hardcover', {}, { timeout: 5000 })).toBeInTheDocument()
     expect(onAdded).toHaveBeenCalledTimes(1)
     expect(onAdded).toHaveBeenCalledWith(expect.objectContaining({ hardcoverBookId: 10 }))
     expect(load.mock.calls.length).toBeGreaterThanOrEqual(4)
@@ -52,7 +52,7 @@ describe('AddFromAudible', () => {
     const cancel = vi.spyOn(api, 'cancelImport').mockResolvedValue()
     const user = userEvent.setup()
     renderRow()
-    expect(await screen.findByText('Waiting to be added from Audible (#2 in line).')).toBeInTheDocument()
+    expect(await screen.findByText('Waiting to add · #2 in line')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: "Don't add" }))
     expect(cancel).toHaveBeenCalledWith('B08GB58KD5')
     expect(await screen.findByRole('button', { name: 'Add from Audible' })).toBeInTheDocument()
@@ -63,9 +63,17 @@ describe('AddFromAudible', () => {
       queueOf([{ ...base, status: 'checking', position: undefined, message: 'Hardcover is still fetching it from Audible' }]),
     )
     renderRow()
-    expect(await screen.findByText(/Sent to Hardcover\. Hardcover is still fetching it from Audible; checking again shortly\./)).toBeInTheDocument()
+    expect(await screen.findByText('Sent to Hardcover')).toBeInTheDocument()
+    expect(screen.getByText('Hardcover is still fetching it from Audible.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: "Don't add" })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Add from Audible' })).not.toBeInTheDocument()
+  })
+
+  it('says what a running import is doing', async () => {
+    vi.spyOn(api, 'fetchImportQueue').mockResolvedValue(queueOf([{ ...base, status: 'running', position: undefined, message: 'Waiting for the sync to finish' }]))
+    renderRow()
+    expect(await screen.findByRole('status')).toHaveTextContent('Adding from AudibleWaiting for the sync to finish.')
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
   })
 
   it('says what a waiting import waits on', async () => {
@@ -77,7 +85,7 @@ describe('AddFromAudible', () => {
   it('does not report an old finished import as new', async () => {
     vi.spyOn(api, 'fetchImportQueue').mockResolvedValue(queueOf([{ ...base, status: 'done', linked: true }]))
     const onAdded = renderRow()
-    expect(await screen.findByText('Added to Hardcover.')).toBeInTheDocument()
+    expect(await screen.findByText('Added to Hardcover')).toBeInTheDocument()
     expect(onAdded).not.toHaveBeenCalled()
   })
 
