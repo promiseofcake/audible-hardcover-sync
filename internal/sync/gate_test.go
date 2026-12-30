@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -539,5 +540,31 @@ func TestRun_NotWantedDuringLookupIsKept(t *testing.T) {
 				t.Errorf("decision = %q, want not_wanted kept", d)
 			}
 		})
+	}
+}
+
+func TestRun_ConfirmUnsureLooksAtEveryBookInTurn(t *testing.T) {
+	// 25 books that never match come first in the library; the clean
+	// match after them still gets its turn on the next sync.
+	fh := newFakeHardcover()
+	fh.byASIN = map[string]int64{"LAST": 777}
+	store := newTestStore(t)
+	var items []audible.LibraryItem
+	for i := 0; i < maxCleanChecks; i++ {
+		items = append(items, audible.LibraryItem{ASIN: fmt.Sprintf("U%02d", i), Title: "Unmatchable", IsFinished: true, PercentComplete: 100})
+	}
+	items = append(items, audible.LibraryItem{ASIN: "LAST", Title: "Matched", IsFinished: true, PercentComplete: 100})
+
+	res := runMode(t, "confirm_unsure", items, fh, store, &fakeNotifier{})
+	if res.Waiting != len(items) || fh.identifierLookups != maxCleanChecks {
+		t.Fatalf("first sync = %+v with %d lookups, want all waiting and %d lookups", res, fh.identifierLookups, maxCleanChecks)
+	}
+	fh.identifierLookups = 0
+	res = runMode(t, "confirm_unsure", items, fh, store, &fakeNotifier{})
+	if _, ok := fh.inserted[777]; !ok || res.Synced != 1 {
+		t.Errorf("second sync = %+v, inserted %v; want the clean match synced", res, fh.inserted)
+	}
+	if fh.identifierLookups > maxCleanChecks {
+		t.Errorf("lookups = %d, want at most %d", fh.identifierLookups, maxCleanChecks)
 	}
 }

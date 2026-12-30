@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS review_books (
     percent_complete REAL NOT NULL DEFAULT 0,
     decision TEXT NOT NULL DEFAULT '',
     notified INTEGER NOT NULL DEFAULT 0,
-    first_seen TEXT NOT NULL
+    first_seen TEXT NOT NULL,
+    clean_checked_at TEXT NOT NULL DEFAULT ''
 );`
 
 const reviewColumns = `asin, title, author, cover_url, shared, status, percent_complete, decision, notified, first_seen`
@@ -189,6 +190,36 @@ func (s *Store) ClaimSyncDecision(asin string) (Decision, error) {
 		return DecisionNone, fmt.Errorf("claim sync decision %q: %w", asin, err)
 	}
 	return Decision(d), nil
+}
+
+// CleanCheckTimes returns, for each book in the review list that is still
+// undecided, when "Confirm unsure books" last looked it up for a clean
+// match (zero when never). Books not in the list yet aren't in the map.
+func (s *Store) CleanCheckTimes() (map[string]time.Time, error) {
+	rows, err := s.db.Query(`SELECT asin, clean_checked_at FROM review_books WHERE decision = ''`)
+	if err != nil {
+		return nil, fmt.Errorf("read clean check times: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var asin, at string
+		if err := rows.Scan(&asin, &at); err != nil {
+			return nil, fmt.Errorf("scan clean check time: %w", err)
+		}
+		t, _ := time.Parse(time.RFC3339Nano, at)
+		out[asin] = t
+	}
+	return out, rows.Err()
+}
+
+// MarkCleanChecked records that the book was just looked up for a clean
+// match, so the next sync looks at others first.
+func (s *Store) MarkCleanChecked(asin string, at time.Time) error {
+	if _, err := s.db.Exec(`UPDATE review_books SET clean_checked_at = ? WHERE asin = ?`, at.UTC().Format(time.RFC3339Nano), asin); err != nil {
+		return fmt.Errorf("mark clean checked %q: %w", asin, err)
+	}
+	return nil
 }
 
 func (s *Store) queryReview(what, where string, args ...any) ([]ReviewBook, error) {

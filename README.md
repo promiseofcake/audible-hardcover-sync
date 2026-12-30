@@ -266,7 +266,8 @@ is clean: it syncs like any other. **Confirm every book** holds every book,
 clean or not. Clean means Hardcover has an audiobook edition of it
 found by its ASIN, its Audible link or its ISBN, or by a Strict title and
 author match (0.95), or on the book you matched it to yourself. Up to 25
-waiting books are looked up per sync. Shared books always wait under the
+waiting books are looked up per sync, the ones looked at longest ago first,
+so every book gets its turn. Shared books always wait under the
 Confirm modes.
 
 Audible marks books shared from another account, but not whose they are,

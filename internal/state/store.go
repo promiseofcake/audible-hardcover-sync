@@ -123,6 +123,10 @@ func Open(path string) (*Store, error) {
 			return nil, err
 		}
 	}
+	if err := addColumn(db, "review_books", "clean_checked_at", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
 }
 
