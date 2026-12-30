@@ -92,7 +92,9 @@ export interface ImportItem {
   author: string
   // 'elsewhere': Hardcover put the import on another book or a non-audio
   // edition; nothing was matched, and message says what happened.
-  status: 'queued' | 'running' | 'done' | 'elsewhere' | 'failed'
+  // 'checking': sent to Hardcover, waiting to be checked again; it can't
+  // be stopped any more.
+  status: 'queued' | 'checking' | 'running' | 'done' | 'elsewhere' | 'failed'
   message?: string
   hardcoverBookId?: number
   editionId?: number
@@ -105,13 +107,30 @@ export interface ImportItem {
 export interface ImportQueue {
   items: ImportItem[]
   queued: number
+  checking: number
   running: number
   done: number
   elsewhere: number
   failed: number
 }
 
+// AddMissingPreview is what Add all missing would queue, to confirm.
+export interface AddMissingPreview {
+  books: { asin: string; title: string; author: string; hardcoverBookId: number; hasAudiobook: boolean }[]
+  alreadyQueued: number
+  pending: number
+  elsewhere: number
+  notWanted: number
+}
+
 export interface AddMissingResult {
   added: number
-  alreadyQueued: number
+  // Confirmed books that no longer fit, so weren't queued.
+  skipped: number
+}
+
+export interface CancelImportsResult {
+  cancelled: number
+  // Imports already sent to Hardcover, or running, which finish.
+  carryOn: number
 }

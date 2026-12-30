@@ -268,13 +268,18 @@ func failRetry(status int, format string, args ...any) *apiError {
 // decodeJSONBody decodes one small JSON object from an application/json
 // request, and nothing after it.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any) *apiError {
+	return decodeJSONBodyUpTo(w, r, v, 4096)
+}
+
+// decodeJSONBodyUpTo is decodeJSONBody for a body of up to limit bytes.
+func decodeJSONBodyUpTo(w http.ResponseWriter, r *http.Request, v any, limit int64) *apiError {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		// A JSON content type can't be sent by a plain cross-site form or
 		// fetch without a preflight this server never answers.
 		return fail(http.StatusUnsupportedMediaType, "send the request as application/json")
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	if err := dec.Decode(v); err != nil {
 		return fail(http.StatusBadRequest, "invalid request body")
 	}

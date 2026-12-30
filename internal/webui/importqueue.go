@@ -3,6 +3,7 @@ package webui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -398,74 +399,132 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 	s.writeQueuedImport(w, req.ASIN)
 }
 
-type addMissingResponse struct {
-	// Added is how many books were queued; AlreadyQueued were waiting or
-	// running already.
-	Added         int `json:"added"`
-	AlreadyQueued int `json:"alreadyQueued"`
+// missingBookDTO is one book "Add all missing" would queue.
+type missingBookDTO struct {
+	ASIN            string `json:"asin"`
+	Title           string `json:"title"`
+	Author          string `json:"author"`
+	HardcoverBookID int64  `json:"hardcoverBookId"`
+	HasAudiobook    bool   `json:"hasAudiobook"`
 }
 
-// handleAddAllMissing queues an import for every book whose audiobook
-// edition is missing from Hardcover: matched books not marked Not wanted,
-// without an import that is pending or landed elsewhere.
+// addMissingPreview is what "Add all missing" would do, for the user to
+// confirm: the books it queues and how many it leaves out, and why.
+type addMissingPreview struct {
+	Books         []missingBookDTO `json:"books"`
+	AlreadyQueued int              `json:"alreadyQueued"`
+	Pending       int              `json:"pending"`
+	Elsewhere     int              `json:"elsewhere"`
+	NotWanted     int              `json:"notWanted"`
+}
+
+func (s *Server) addMissingPreview() (addMissingPreview, map[string]state.MissingAudioCandidate, error) {
+	cands, err := s.store.MissingAudioCandidates()
+	if err != nil {
+		return addMissingPreview{}, nil, err
+	}
+	out := addMissingPreview{Books: []missingBookDTO{}}
+	eligible := map[string]state.MissingAudioCandidate{}
+	for _, c := range cands {
+		switch {
+		case c.Eligible():
+			eligible[c.ASIN] = c
+			out.Books = append(out.Books, missingBookDTO{ASIN: c.ASIN, Title: c.Title, Author: c.Author, HardcoverBookID: c.BookID, HasAudiobook: c.HasAudiobook})
+		case c.NotWanted:
+			out.NotWanted++
+		case c.Elsewhere:
+			out.Elsewhere++
+		case c.Pending:
+			out.Pending++
+		default:
+			out.AlreadyQueued++
+		}
+	}
+	return out, eligible, nil
+}
+
+// handleAddMissingPreview shows what "Add all missing" would queue.
+func (s *Server) handleAddMissingPreview(w http.ResponseWriter, r *http.Request) {
+	p, _, err := s.addMissingPreview()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+// maxAddMissing bounds one "Add all missing".
+const maxAddMissing = 2000
+
+type addMissingRequest struct {
+	// Books are the ones the user confirmed, from the preview.
+	Books []struct {
+		ASIN            string `json:"asin"`
+		HardcoverBookID int64  `json:"hardcoverBookId"`
+	} `json:"books"`
+}
+
+type addMissingResponse struct {
+	// Added is how many books were queued. Skipped were in the confirmed
+	// list but no longer fit (queued meanwhile, matched to another book,
+	// Not wanted, …), and weren't queued.
+	Added   int `json:"added"`
+	Skipped int `json:"skipped"`
+}
+
+// handleAddAllMissing queues the books the user confirmed from the preview,
+// and only those: each must still be on the list, unchanged, or it is
+// skipped. All of them are queued in one transaction.
 func (s *Server) handleAddAllMissing(w http.ResponseWriter, r *http.Request) {
 	if err := checkSameOrigin(r); err != nil {
 		writeError(w, http.StatusForbidden, err)
 		return
 	}
-	recs, err := s.missingAudiobooks()
+	var req addMissingRequest
+	if e := decodeJSONBodyUpTo(w, r, &req, 128<<10); e != nil {
+		writeError(w, e.status, e.err)
+		return
+	}
+	if len(req.Books) == 0 {
+		writeError(w, http.StatusBadRequest, errors.New("choose at least one book"))
+		return
+	}
+	if len(req.Books) > maxAddMissing {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("choose at most %d books", maxAddMissing))
+		return
+	}
+	_, eligible, err := s.addMissingPreview()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	var items []state.ImportItem
+	seen := map[string]bool{}
 	var out addMissingResponse
-	for _, rec := range recs {
-		bookID := rec.BookID
-		added, e := s.enqueue(rec.ASIN, &bookID)
-		if e != nil {
-			writeError(w, e.status, e.err)
-			return
+	for _, b := range req.Books {
+		c, ok := eligible[b.ASIN]
+		if !ok || seen[b.ASIN] || c.BookID != b.HardcoverBookID {
+			out.Skipped++
+			continue
 		}
-		if added {
-			out.Added++
-		} else {
-			out.AlreadyQueued++
-		}
+		seen[b.ASIN] = true
+		bookID := c.BookID
+		items = append(items, state.ImportItem{
+			ASIN: c.ASIN, Title: c.Title, Author: c.Author, BookID: &bookID,
+			Matched: true, MatchBookID: c.BookID,
+		})
 	}
-	if out.Added > 0 {
+	added, err := s.store.EnqueueImports(items)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	out.Added = added
+	out.Skipped += len(items) - added
+	if added > 0 {
 		s.wakeImportQueue()
 	}
 	writeJSON(w, http.StatusOK, out)
-}
-
-// missingAudiobooks lists the books "Add all missing" queues.
-func (s *Server) missingAudiobooks() ([]state.EditionRecord, error) {
-	recs, err := s.store.ListMissingAudio()
-	if err != nil {
-		return nil, err
-	}
-	pending, err := s.store.PendingImportASINs()
-	if err != nil {
-		return nil, err
-	}
-	var out []state.EditionRecord
-	for _, rec := range recs {
-		if pending[rec.ASIN] {
-			continue
-		}
-		if c, err := s.store.ImportConflictFor(rec.ASIN); err != nil {
-			return nil, err
-		} else if c != nil {
-			continue // landed elsewhere before: the user looks at it first
-		}
-		if rb, err := s.store.ReviewBook(rec.ASIN); err != nil {
-			return nil, err
-		} else if rb != nil && rb.Decision == state.DecisionNotWanted {
-			continue
-		}
-		out = append(out, rec)
-	}
-	return out, nil
 }
 
 // handleCancelImports removes every import still waiting its turn; the one

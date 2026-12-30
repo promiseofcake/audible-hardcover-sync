@@ -315,7 +315,7 @@ offers that import on the **Needs you** page. Nothing is added unless you
 press a button: the import changes Hardcover's shared catalog, not just
 your library.
 
-- **No audiobook on Hardcover** lists synced books whose audiobook edition is missing on
+- **Audiobook editions to add** lists synced books whose audiobook edition is missing on
   Hardcover, or isn't linked to your Audible copy. Books synced before this
   version are checked a few at a time, 10 per sync, and books still
   missing one are checked again weekly, since anyone can add it. **Add from Audible**
@@ -323,8 +323,10 @@ your library.
   its ebook and print editions. **View on Hardcover** opens the book, where
   you can report anything else that's wrong (authors, duplicates) for a
   librarian to fix. **Dismiss** hides a book from the list. **Add all
-  missing** queues every book on the list at once, after asking, leaving
-  out Not wanted books and imports that are waiting or landed elsewhere.
+  missing** first shows what it would queue (how many books have no
+  audiobook, how many have one that isn't linked, and what it leaves out:
+  Not wanted books, and imports that are waiting, still being checked or
+  landed elsewhere), then queues exactly those books once you confirm.
 - **Not matched yet** offers **Add to Hardcover from Audible** under the search
   results for a book that isn't on Hardcover. If Hardcover has exactly one
   book with the same title and author, the audiobook is added to that book
@@ -335,13 +337,15 @@ your library.
 
 Every Add goes into an import queue saved on the server, and one import
 runs at a time, in order. The page shows how far the queue has got, which
-book is being added, and any that failed or landed on another book, with
-**Stop the rest** and **Clear finished**. A sync only delays the queue;
+book is being added, how many were added, failed or need a look, with
+**Try again** and **Remove from list** on each problem, **Stop waiting
+imports** and **Clear added**. Stopping only drops imports that haven't
+been sent to Hardcover; one that was sent is checked until it finishes. A sync only delays the queue;
 no sync runs during an import, and an import never gives up waiting for
 one. The queue carries on after a restart: an import that was running is
 only checked, never sent twice. An import Hardcover is still fetching is
 checked again every 30 seconds, and one that couldn't reach Hardcover is
-tried up to 5 times. The server always chooses which Hardcover book the
+tried up to 5 times in a row. The server always chooses which Hardcover book the
 audiobook is added to, and an import is skipped if the book's match
 changed after it was queued. Marking a book Not wanted, or dismissing it,
 drops its waiting import.

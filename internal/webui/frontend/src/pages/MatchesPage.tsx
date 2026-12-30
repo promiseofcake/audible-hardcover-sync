@@ -11,9 +11,13 @@ interface MatchesPageProps {
   onSyncStarted?: () => void
   // Bumped by the page when imports finished, to reload the shelf.
   reloadKey?: number
+  // Called with how many books wait for a match, once loaded. Given by a
+  // page that shows its own "all caught up"; this section then says only
+  // that it has nothing.
+  onLoaded?: (count: number) => void
 }
 
-export default function MatchesPage({ status = null, onSyncStarted = () => {}, reloadKey = 0 }: MatchesPageProps) {
+export default function MatchesPage({ status = null, onSyncStarted = () => {}, reloadKey = 0, onLoaded }: MatchesPageProps) {
   const [books, setBooks] = useState<UnmatchedBook[]>([])
   const [selectedAsin, setSelectedAsin] = useState<string | null>(null)
   const [fetchedBook, setFetchedBook] = useState<UnmatchedBook | null>(null)
@@ -32,7 +36,23 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {}, r
     panelRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   }, [selectedBook])
 
-  const reloadShelf = () => fetchUnmatched().then(setBooks)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const onLoadedRef = useRef(onLoaded)
+  useEffect(() => {
+    onLoadedRef.current = onLoaded
+  }, [onLoaded])
+  const reloadShelf = () =>
+    fetchUnmatched()
+      .then((list) => {
+        setBooks(list)
+        setLoadError(null)
+        onLoadedRef.current?.(list.length)
+      })
+      .catch((err) => setLoadError(err instanceof Error ? err.message : String(err)))
+  const retryLoad = () => {
+    setLoading(true)
+    reloadShelf().finally(() => setLoading(false))
+  }
 
   useEffect(() => {
     reloadShelf().finally(() => setLoading(false))
@@ -114,9 +134,20 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {}, r
         </p>
       )}
 
-      {!loading && books.length === 0 ? (
+      {loadError !== null && (
+        <div role="alert" className="font-mono text-xs bg-burgundy-soft text-burgundy rounded-lg px-4 py-3 mb-6 flex items-center justify-between gap-3">
+          <span>Couldn't load the books waiting for a match: {loadError}</span>
+          <button type="button" className="underline" onClick={retryLoad}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!loading && loadError === null && books.length === 0 && onLoaded ? (
+        <p className="text-sm text-muted">No books need a manual match right now.</p>
+      ) : !loading && loadError === null && books.length === 0 ? (
         <AllCaughtUp status={status} onSyncStarted={onSyncStarted} />
-      ) : (
+      ) : !loading && loadError !== null && books.length === 0 ? null : (
         <div className="grid grid-cols-1 md:grid-cols-[320px_1fr] gap-6 items-start">
           <Shelf books={books} selectedAsin={selectedAsin} onSelect={setSelectedAsin} />
           {loading && <p className="text-muted text-sm">Loading…</p>}

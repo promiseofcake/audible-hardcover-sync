@@ -320,21 +320,39 @@ func TestImportQueue_AddAllMissing(t *testing.T) {
 	store.SetPendingImport("B000000005", nil)
 	imp := &fakeImporter{}
 	srv := New(store, imp)
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
 
-	rec := postJSON(t, srv, "/api/import-queue/add-missing", `{}`)
+	preview := decodeJSON[addMissingPreview](t, get("/api/import-queue/add-missing"))
+	if len(preview.Books) != 2 || preview.NotWanted != 1 || preview.Elsewhere != 1 || preview.Pending != 1 {
+		t.Fatalf("preview = %+v, want 2 books, 1 Not wanted, 1 elsewhere, 1 pending", preview)
+	}
+	// Another book becomes eligible after the preview: confirming the
+	// preview queues only the two it showed.
+	add("B000000006", 6)
+	body := `{"books":[{"asin":"B000000001","hardcoverBookId":1},{"asin":"B000000002","hardcoverBookId":2}]}`
+	rec := postJSON(t, srv, "/api/import-queue/add-missing", body)
 	got := decodeJSON[addMissingResponse](t, rec)
-	if rec.Code != http.StatusOK || got.Added != 2 || got.AlreadyQueued != 0 {
+	if rec.Code != http.StatusOK || got.Added != 2 || got.Skipped != 0 {
 		t.Fatalf("Add all missing = %d %+v, want 2 added", rec.Code, got)
 	}
-	got = decodeJSON[addMissingResponse](t, postJSON(t, srv, "/api/import-queue/add-missing", `{}`))
-	if got.Added != 0 || got.AlreadyQueued != 2 {
-		t.Errorf("second press = %+v, want both already queued", got)
+	if it, _ := store.QueuedImport("B000000006"); it != nil {
+		t.Errorf("unconfirmed book queued: %+v", it)
 	}
-	q := decodeJSON[importQueueDTO](t, func() *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/import-queue", nil))
-		return rec
-	}())
+	// Confirming again: both are waiting already.
+	if got = decodeJSON[addMissingResponse](t, postJSON(t, srv, "/api/import-queue/add-missing", body)); got.Added != 0 || got.Skipped != 2 {
+		t.Errorf("second press = %+v, want both skipped", got)
+	}
+	// A book matched to another Hardcover book since the preview, a Not
+	// wanted one, and one never shown are skipped.
+	body = `{"books":[{"asin":"B000000006","hardcoverBookId":99},{"asin":"B000000003","hardcoverBookId":3},{"asin":"B000000404","hardcoverBookId":4}]}`
+	if got = decodeJSON[addMissingResponse](t, postJSON(t, srv, "/api/import-queue/add-missing", body)); got.Added != 0 || got.Skipped != 3 {
+		t.Errorf("changed books = %+v, want all 3 skipped", got)
+	}
+	q := decodeJSON[importQueueDTO](t, get("/api/import-queue"))
 	if q.Queued != 2 || len(q.Items) != 2 || q.Items[0].Position != 1 || q.Items[1].Position != 2 {
 		t.Errorf("queue = %+v, want two waiting in order", q)
 	}
@@ -344,11 +362,12 @@ func TestImportQueue_AddAllMissing(t *testing.T) {
 	if len(imp.imports) != 1 || imp.imports[0] == nil || *imp.imports[0] != 1 {
 		t.Errorf("imports = %v, want one on book 1", imp.imports)
 	}
-	if postJSON(t, srv, "/api/import-queue/add-missing", `{}`).Code != http.StatusOK {
-		t.Error("third press failed")
+	if rec := postJSON(t, srv, "/api/import-queue/add-missing", `{"books":[]}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("empty confirm = %d, want 400", rec.Code)
 	}
 	// The refusal of a cross-site request holds here too.
-	req := httptest.NewRequest(http.MethodPost, "/api/import-queue/add-missing", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/import-queue/add-missing", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)

@@ -317,3 +317,92 @@ func (s *Store) RemoveFinishedImport(asin string) (bool, error) {
 	n, err := res.RowsAffected()
 	return n == 1, err
 }
+
+// MissingAudioCandidate is a book on the missing-audiobook list, with what
+// would keep "Add all missing" from queuing it.
+type MissingAudioCandidate struct {
+	ASIN, Title, Author string
+	BookID              int64
+	// HasAudiobook is true when Hardcover has an audiobook edition that
+	// isn't linked to the ASIN, false when it has none.
+	HasAudiobook bool
+	Pending      bool   // an import was sent and isn't confirmed yet
+	Elsewhere    bool   // an earlier import landed somewhere else
+	NotWanted    bool   // the user marked the book Not wanted
+	QueueStatus  string // its import queue status, "" when it has none
+}
+
+// Eligible reports whether "Add all missing" would queue the book.
+func (c MissingAudioCandidate) Eligible() bool {
+	active := c.QueueStatus == ImportQueued || c.QueueStatus == ImportChecking || c.QueueStatus == ImportRunning
+	return !c.Pending && !c.Elsewhere && !c.NotWanted && !active
+}
+
+// MissingAudioCandidates lists the books on the missing-audiobook list (see
+// ListMissingAudio) in one query, with what stands in the way of each.
+func (s *Store) MissingAudioCandidates() ([]MissingAudioCandidate, error) {
+	rows, err := s.db.Query(`
+		SELECT e.asin, e.title, e.author, e.book_id, e.audiobook,
+		       p.asin IS NOT NULL, c.asin IS NOT NULL, COALESCE(r.decision, '') = 'not_wanted', COALESCE(q.status, '')
+		FROM book_editions e
+		JOIN sync_state s ON s.asin = e.asin
+		LEFT JOIN pending_imports p ON p.asin = e.asin
+		LEFT JOIN import_conflicts c ON c.asin = e.asin
+		LEFT JOIN review_books r ON r.asin = e.asin
+		LEFT JOIN import_queue q ON q.asin = e.asin
+		WHERE e.asin_linked = 0 AND e.dismissed = 0 AND e.imported = 0
+		  AND s.unmatched = 0 AND s.hardcover_book_id = e.book_id
+		ORDER BY e.title, e.asin`)
+	if err != nil {
+		return nil, fmt.Errorf("list missing audiobook candidates: %w", err)
+	}
+	defer rows.Close()
+	var out []MissingAudioCandidate
+	for rows.Next() {
+		var c MissingAudioCandidate
+		if err := rows.Scan(&c.ASIN, &c.Title, &c.Author, &c.BookID, &c.HasAudiobook, &c.Pending, &c.Elsewhere, &c.NotWanted, &c.QueueStatus); err != nil {
+			return nil, fmt.Errorf("scan missing audiobook candidate: %w", err)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// EnqueueImports queues several imports in one transaction: all of them,
+// or none if a write fails. A book already waiting or running is kept, and
+// not counted.
+func (s *Store) EnqueueImports(items []ImportItem) (added int, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("queue imports: %w", err)
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	for i, it := range items {
+		// Keep the order they were given in.
+		at := now.Add(time.Duration(i) * time.Microsecond).Format(time.RFC3339Nano)
+		res, err := tx.Exec(`
+			INSERT INTO import_queue (asin, title, author, book_id, matched, match_book_id, status, queued_at, updated_at, next_try_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(asin) DO UPDATE SET
+				title = excluded.title, author = excluded.author, book_id = excluded.book_id,
+				matched = excluded.matched, match_book_id = excluded.match_book_id,
+				status = excluded.status, message = '', result_book_id = 0, edition_id = 0,
+				slug = '', linked = 0, attempts = 0, failures = 0, queued_at = excluded.queued_at,
+				updated_at = excluded.updated_at, next_try_at = excluded.next_try_at
+			WHERE import_queue.status NOT IN ('queued', 'checking', 'running')`,
+			it.ASIN, it.Title, it.Author, it.BookID, boolToInt(it.Matched), it.MatchBookID, ImportQueued, at, at, at)
+		if err != nil {
+			return 0, fmt.Errorf("queue import %q: %w", it.ASIN, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("queue import %q: %w", it.ASIN, err)
+		}
+		added += int(n)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("queue imports: %w", err)
+	}
+	return added, nil
+}

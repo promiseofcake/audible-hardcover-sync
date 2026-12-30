@@ -1,86 +1,83 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ImportQueue } from '../types'
-import { cancelImports, clearImports, fetchImportQueue, hardcoverBookUrl } from '../api'
+import { useState } from 'react'
+import { cancelImports, clearImports, hardcoverBookUrl, importFromAudible, removeImport } from '../api'
+import { queueActive, useImportQueueContext } from '../hooks/useImportQueue'
 import { Button } from './ui'
 
-interface ImportQueuePanelProps {
-  // Bumped when imports were queued, to load the queue at once.
-  refreshKey?: number
-  // Called when the count of finished imports changes, so the page can
-  // reload the books they changed.
-  onFinished?: () => void
-}
-
-const activePollMs = 3000
-
-// ImportQueuePanel shows the saved import queue: how far it has got, what
-// is running, and imports that failed or landed on another book. It hides
-// when the queue is empty.
-export default function ImportQueuePanel({ refreshKey = 0, onFinished }: ImportQueuePanelProps) {
-  const [queue, setQueue] = useState<ImportQueue | null>(null)
+// ImportQueuePanel shows the page's import queue: how much is processed,
+// how much was added, what is running, and imports that failed or landed
+// on another book, each with what can be done about it. It hides when the
+// queue is empty.
+export default function ImportQueuePanel() {
+  const ctx = useImportQueueContext()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [note, setNote] = useState<string | null>(null)
 
-  const load = useCallback(
-    () =>
-      fetchImportQueue()
-        .then(setQueue)
-        .catch(() => {}),
-    [],
-  )
+  if (ctx === null) return null
+  const { queue, stale, refresh } = ctx
 
-  useEffect(() => {
-    load()
-  }, [load, refreshKey])
-
-  const active = (queue?.queued ?? 0) + (queue?.running ?? 0) > 0
-  useEffect(() => {
-    if (!active) return
-    const timer = setInterval(load, activePollMs)
-    return () => clearInterval(timer)
-  }, [active, load])
-
-  const finished = queue === null ? 0 : queue.done + queue.elsewhere + queue.failed
-  const seenFinished = useRef<number | null>(null)
-  useEffect(() => {
-    if (queue === null) return
-    if (seenFinished.current !== null && finished > seenFinished.current) onFinished?.()
-    seenFinished.current = finished
-  }, [queue, finished, onFinished])
-
-  const act = async (fn: () => Promise<void>) => {
+  const act = async (fn: () => Promise<string | void>) => {
     setBusy(true)
     setError(null)
+    setNote(null)
     try {
-      await fn()
-      await load()
+      const msg = await fn()
+      if (msg) setNote(msg)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
+      await refresh()
       setBusy(false)
     }
   }
 
-  if (queue === null || queue.items.length === 0) return null
+  const stopWaiting = () =>
+    act(async () => {
+      const res = await cancelImports()
+      let msg = `Stopped ${res.cancelled} waiting ${res.cancelled === 1 ? 'import' : 'imports'}.`
+      if (res.carryOn > 0) {
+        msg += ` ${res.carryOn} already sent to Hardcover ${res.carryOn === 1 ? 'finishes' : 'finish'} on ${res.carryOn === 1 ? 'its' : 'their'} own.`
+      }
+      return msg
+    })
+
+  if (queue === null || queue.items.length === 0) {
+    return stale ? (
+      <p role="alert" className="mb-8 text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">
+        Couldn't load the import queue. Trying again automatically.
+      </p>
+    ) : null
+  }
+
   const total = queue.items.length
+  const processed = queue.done + queue.elsewhere + queue.failed
+  const active = queueActive(queue)
   const running = queue.items.find((it) => it.status === 'running')
   const problems = queue.items.filter((it) => it.status === 'failed' || it.status === 'elsewhere')
+  const counts = [
+    queue.done > 0 && `${queue.done} added`,
+    queue.elsewhere > 0 && `${queue.elsewhere} need a look`,
+    queue.failed > 0 && `${queue.failed} failed`,
+    queue.running > 0 && `${queue.running} importing`,
+    queue.checking > 0 && `${queue.checking} sent, being checked`,
+    queue.queued > 0 && `${queue.queued} waiting`,
+  ].filter(Boolean)
 
   return (
     <section className="bg-panel border border-line rounded-xl p-4 sm:p-5 mb-8" aria-label="Imports from Audible">
       <div className="flex items-baseline justify-between gap-3 flex-wrap mb-3">
         <h2 className="font-serif font-semibold text-lg">
-          {active ? `Adding from Audible: ${finished} of ${total} done` : `Added from Audible: ${queue.done} of ${total}`}
+          {active ? `Importing audiobooks: ${processed} of ${total} processed` : `Finished importing ${total} ${total === 1 ? 'audiobook' : 'audiobooks'}`}
         </h2>
         <div className="flex gap-2">
           {queue.queued > 0 && (
-            <Button kind="secondary" busy={busy} onClick={() => act(cancelImports)}>
-              Stop the rest
+            <Button kind="secondary" busy={busy} onClick={stopWaiting}>
+              Stop waiting imports
             </Button>
           )}
-          {finished > 0 && (
+          {queue.done > 0 && (
             <Button kind="secondary" busy={busy} onClick={() => act(clearImports)}>
-              Clear finished
+              Clear added
             </Button>
           )}
         </div>
@@ -88,37 +85,53 @@ export default function ImportQueuePanel({ refreshKey = 0, onFinished }: ImportQ
       <div
         className="h-2 rounded-full bg-paper border border-line overflow-hidden mb-3"
         role="progressbar"
+        aria-label="Imports processed"
         aria-valuemin={0}
         aria-valuemax={total}
-        aria-valuenow={finished}
+        aria-valuenow={processed}
       >
-        <div className="h-full bg-pine transition-all" style={{ width: `${(finished / total) * 100}%` }} />
+        <div className="h-full bg-pine transition-all" style={{ width: `${(processed / total) * 100}%` }} />
       </div>
-      <p className="text-sm text-muted" role="status">
-        {running
-          ? `Now adding “${running.title || running.asin}”${running.message ? `. ${running.message}` : ''}.`
-          : active
-            ? `${queue.queued} waiting.`
-            : 'Nothing left to add.'}
-        {active && running && queue.queued > 0 ? ` ${queue.queued} more waiting.` : ''}
-        {' '}One import runs at a time, and the queue carries on if the app restarts.
+      <p className="text-sm" role="status">
+        {counts.join(' · ')}
+      </p>
+      <p className="text-sm text-muted mt-1">
+        {running ? `Now adding “${running.title || running.asin}”${running.message ? `. ${running.message}` : ''}. ` : ''}
+        One import runs at a time, and the queue carries on if the app restarts.
       </p>
       {problems.length > 0 && (
         <ul className="mt-3 flex flex-col gap-2">
           {problems.map((it) => (
-            <li key={it.asin} className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">
-              <span className="font-semibold">{it.title || it.asin}:</span> {it.message}
-              {it.status === 'elsewhere' && it.slug && (
-                <>
-                  {' '}
+            <li key={it.asin} className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy flex flex-col gap-2">
+              <p>
+                <span className="font-semibold">{it.title || it.asin}:</span> {it.message}
+              </p>
+              <div className="flex flex-wrap gap-2 items-center">
+                {it.status === 'elsewhere' && it.slug && (
                   <a className="underline" href={hardcoverBookUrl(it.slug)} target="_blank" rel="noreferrer">
                     Open the book it landed on ↗
                   </a>
-                </>
-              )}
+                )}
+                <Button kind="secondary" busy={busy} onClick={() => act(async () => void (await importFromAudible(it.asin)))}>
+                  {it.status === 'elsewhere' ? 'Check again' : 'Try again'}
+                </Button>
+                <Button kind="secondary" busy={busy} onClick={() => act(() => removeImport(it.asin))}>
+                  Remove from list
+                </Button>
+              </div>
             </li>
           ))}
         </ul>
+      )}
+      {note !== null && (
+        <p role="status" className="mt-3 text-sm text-muted">
+          {note}
+        </p>
+      )}
+      {stale && (
+        <p role="alert" className="mt-3 text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">
+          Couldn't refresh import progress. Trying again automatically.
+        </p>
       )}
       {error !== null && (
         <p role="alert" className="mt-3 text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">

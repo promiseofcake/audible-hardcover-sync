@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ImportItem } from '../types'
-import { cancelImport, fetchQueuedImport, hardcoverBookUrl, importFromAudible } from '../api'
+import { cancelImport, hardcoverBookUrl, importFromAudible } from '../api'
+import { useImportQueueContext } from '../hooks/useImportQueue'
 import { Button } from './ui'
 
 interface AddFromAudibleProps {
@@ -9,79 +10,57 @@ interface AddFromAudibleProps {
   // Hardcover finds the book or creates it.
   hardcoverBookId?: number
   label: string
-  // Called once when this book's import finishes and the audiobook is on
-  // Hardcover.
+  // Called once when an import this row saw waiting or running finishes
+  // and the audiobook is on Hardcover.
   onAdded: (result: ImportItem) => void
-  // Bumped by the page when it queued imports itself (Add all missing), so
-  // this row picks up its place in the queue.
-  refreshKey?: number
 }
 
-const pollMs = 4000
+function isActive(it: ImportItem | null | undefined): boolean {
+  return it?.status === 'queued' || it?.status === 'checking' || it?.status === 'running'
+}
 
 // AddFromAudible queues Hardcover's own Audible import for one book, which
 // adds the audiobook edition, with Audible's narrator, length and cover, to
 // Hardcover's shared catalog. It only runs when the user presses it. The
-// queue is saved on the server and runs one import at a time, so the row
-// shows where the book stands, also after a reload.
-export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded, refreshKey = 0 }: AddFromAudibleProps) {
+// queue is saved on the server and runs one import at a time; the row
+// shows where the book stands from the page's one read of the queue.
+export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded }: AddFromAudibleProps) {
+  const queue = useImportQueueContext()
   const [busy, setBusy] = useState(false)
-  const [item, setItem] = useState<ImportItem | null>(null)
   const [error, setError] = useState<string | null>(null)
-  // Only an import this row saw waiting or running reports onAdded, so an
-  // old finished entry doesn't fire it again on a reload.
-  const watching = useRef(false)
-  // Bumped by each press, so a slower read from before it doesn't undo it.
-  const pressed = useRef(0)
+  // What this row's own press answered, until the page's queue read has it.
+  const [pressed, setPressed] = useState<ImportItem | null>(null)
+  const [dropped, setDropped] = useState(false)
+
+  const fromQueue = queue?.byAsin.get(asin) ?? null
+  // Once the page's read has the book, it speaks for the row: an entry
+  // cleared from the list later shows the Add button again.
+  if (fromQueue !== null && pressed !== null) setPressed(null)
+  let item: ImportItem | null = fromQueue ?? pressed
+  if (dropped && fromQueue === null) item = null
+
+  // Report an import this row saw waiting or running once it is added.
+  const sawActive = useRef(false)
   const onAddedRef = useRef(onAdded)
   useEffect(() => {
     onAddedRef.current = onAdded
   }, [onAdded])
-
-  const follow = useCallback((next: ImportItem | null) => {
-    setItem(next)
-    if (next === null) return
-    if (next.status === 'queued' || next.status === 'running') {
-      watching.current = true
-    } else if (watching.current) {
-      watching.current = false
-      if (next.status === 'done') onAddedRef.current(next)
-    }
-  }, [])
-
   useEffect(() => {
-    let cancelled = false
-    const at = pressed.current
-    fetchQueuedImport(asin)
-      .then((it) => {
-        if (!cancelled && at === pressed.current) follow(it)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
+    if (isActive(item)) {
+      sawActive.current = true
+    } else if (sawActive.current && item !== null) {
+      sawActive.current = false
+      if (item.status === 'done') onAddedRef.current(item)
     }
-  }, [asin, refreshKey, follow])
-
-  const active = item?.status === 'queued' || item?.status === 'running'
-  useEffect(() => {
-    if (!active) return
-    const timer = setInterval(() => {
-      const at = pressed.current
-      fetchQueuedImport(asin)
-        .then((it) => {
-          if (at === pressed.current) follow(it)
-        })
-        .catch(() => {})
-    }, pollMs)
-    return () => clearInterval(timer)
-  }, [active, asin, follow])
+  }, [item])
 
   const add = async () => {
-    pressed.current++
     setBusy(true)
     setError(null)
     try {
-      follow(await importFromAudible(asin, hardcoverBookId))
+      setPressed(await importFromAudible(asin, hardcoverBookId))
+      setDropped(false)
+      await queue?.refresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -90,19 +69,17 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded, 
   }
 
   const cancel = async () => {
-    pressed.current++
     setBusy(true)
     setError(null)
     try {
       await cancelImport(asin)
-      watching.current = false
-      setItem(null)
+      sawActive.current = false
+      setPressed(null)
+      setDropped(true)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
-      fetchQueuedImport(asin)
-        .then(follow)
-        .catch(() => {})
     } finally {
+      await queue?.refresh()
       setBusy(false)
     }
   }
@@ -123,6 +100,11 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded, 
           </Button>
         </>
       )}
+      {item?.status === 'checking' && (
+        <p className="text-sm text-muted" role="status">
+          Sent to Hardcover. {item.message ? `${item.message}; ` : ''}checking again shortly.
+        </p>
+      )}
       {item?.status === 'running' && (
         <p className="text-sm text-muted" role="status">
           {item.message ? `Adding it from Audible. ${item.message}.` : 'Adding it from Audible…'}
@@ -133,7 +115,7 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded, 
           {item.linked === false ? "Added to Hardcover, but Hardcover didn't link it to the Audible book." : 'Added to Hardcover.'}
         </p>
       )}
-      {!active && item?.status !== 'done' && (
+      {!isActive(item) && item?.status !== 'done' && (
         <Button kind="secondary" busy={busy} onClick={add}>
           {item?.status === 'elsewhere' ? 'Check again' : item?.status === 'failed' ? 'Try again' : label}
         </Button>

@@ -204,3 +204,22 @@ func TestImportQueue_FailuresInARowOnly(t *testing.T) {
 		t.Errorf("failures = %d, want 1", it.Failures)
 	}
 }
+
+func TestEnqueueImports_KeepsOrderAndSkipsWaiting(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.EnqueueImport(ImportItem{ASIN: "A2"}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.EnqueueImports([]ImportItem{{ASIN: "A3"}, {ASIN: "A2"}, {ASIN: "A1"}})
+	if err != nil || n != 2 {
+		t.Fatalf("EnqueueImports = %d, %v; want 2 (A2 was waiting)", n, err)
+	}
+	q, _ := s.ImportQueue()
+	var order []string
+	for _, it := range q {
+		order = append(order, it.ASIN)
+	}
+	if len(order) != 3 || order[0] != "A2" || order[1] != "A3" || order[2] != "A1" {
+		t.Errorf("order = %v, want A2 A3 A1", order)
+	}
+}

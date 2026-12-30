@@ -67,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/audible-import", s.handleAudibleImport)
 	mux.HandleFunc("GET /api/import-queue", s.handleImportQueue)
 	mux.HandleFunc("GET /api/import-queue/{asin}", s.handleQueuedImport)
+	mux.HandleFunc("GET /api/import-queue/add-missing", s.handleAddMissingPreview)
 	mux.HandleFunc("POST /api/import-queue/add-missing", s.handleAddAllMissing)
 	mux.HandleFunc("POST /api/import-queue/cancel", s.handleCancelImports)
 	mux.HandleFunc("POST /api/import-queue/clear", s.handleClearImports)
