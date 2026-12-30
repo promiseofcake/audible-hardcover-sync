@@ -1,33 +1,28 @@
 import { render, screen } from '@testing-library/react'
-import { describe, it, expect } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { describe, it, expect, vi } from 'vitest'
 import RemoveDialog from './RemoveDialog'
 
 describe('RemoveDialog', () => {
-  it('warns that an entry the sync did not add is the user\u2019s own', () => {
+  it('lists what the sync added and what else goes with it', () => {
     render(
       <RemoveDialog
         title="Dune"
-        preview={{ deletes: ['the book from your Hardcover library'], alsoDeletes: ['your review', 'its 2 reads, with their dates'], unlogged: true, targetTitle: 'Dune', targetSlug: 'dune', token: 't1' }}
-        onConfirm={async () => {}}
-        onCancel={() => {}}
-      />,
-    )
-    expect(screen.getByText(/deletes your own Hardcover entry/)).toBeInTheDocument()
-    expect(screen.getByText('its 2 reads, with their dates')).toBeInTheDocument()
-    expect(screen.queryByText(/what the sync added/)).not.toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '“Dune”' })).toHaveAttribute('href', 'https://hardcover.app/books/dune')
-  })
-
-  it('lists what the sync added for a logged entry', () => {
-    render(
-      <RemoveDialog
-        title="Dune"
-        preview={{ deletes: ['the book from your Hardcover library'], alsoDeletes: [], token: 't2' }}
+        preview={{ deletes: ['the book from your Hardcover library'], alsoDeletes: ['your review'], token: 't1' }}
         onConfirm={async () => {}}
         onCancel={() => {}}
       />,
     )
     expect(screen.getByText(/what the sync added/)).toBeInTheDocument()
-    expect(screen.queryByText(/your own Hardcover entry/)).not.toBeInTheDocument()
+    expect(screen.getByText('your review')).toBeInTheDocument()
+  })
+
+  it('shows a refused confirm, such as a changed plan, and keeps the dialog open', async () => {
+    const onConfirm = vi.fn().mockRejectedValue(new Error('what Remove would delete has changed since you looked: open Remove again'))
+    const user = userEvent.setup()
+    render(<RemoveDialog title="Dune" preview={{ deletes: ['x'], alsoDeletes: [], token: 't1' }} onConfirm={onConfirm} onCancel={() => {}} />)
+    await user.click(screen.getByRole('button', { name: 'Remove from Hardcover' }))
+    expect(await screen.findByText(/has changed since you looked/)).toBeInTheDocument()
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
   })
 })

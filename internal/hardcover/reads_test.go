@@ -296,24 +296,3 @@ func TestClient_NullUserBookReads(t *testing.T) {
 		t.Errorf("UpdateUserBookStatus() = %+v, %v; want %+v", e, err, want)
 	}
 }
-
-func TestClient_UserBookForBook(t *testing.T) {
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		if strings.Contains(query, "me") && !strings.Contains(query, "user_books(") {
-			return map[string]any{"me": []map[string]any{{"id": 42, "username": "reader"}}}, nil
-		}
-		if vars["userID"] != float64(42) {
-			t.Errorf("userID = %v, want the token's own user", vars["userID"])
-		}
-		if vars["bookID"] == float64(77) {
-			return map[string]any{"user_books": []map[string]any{{"id": 300, "book_id": 77, "book": map[string]any{"title": "Dune", "slug": "dune"}}}}, nil
-		}
-		return map[string]any{"user_books": []map[string]any{}}, nil
-	})
-	if e, ok, err := c.UserBookForBook(context.Background(), 77); err != nil || !ok || e.ID != 300 || e.Slug != "dune" {
-		t.Errorf("UserBookForBook(77) = %+v, %v, %v; want entry 300 on dune", e, ok, err)
-	}
-	if _, ok, err := c.UserBookForBook(context.Background(), 78); err != nil || ok {
-		t.Errorf("UserBookForBook(78) = %v, %v; want not found", ok, err)
-	}
-}

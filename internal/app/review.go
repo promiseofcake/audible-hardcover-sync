@@ -64,10 +64,6 @@ func (a *App) ReviewBooks(filter, q string) ([]ReviewItem, error) {
 		if err != nil {
 			return nil, err
 		}
-		// A book set to sync with no logged write can still be removed:
-		// that deletes the user's own library entry, wherever Remove finds
-		// it, or says the book isn't on their shelf.
-		can = can || b.Decision == state.DecisionSync
 		items = append(items, ReviewItem{
 			ASIN: b.ASIN, Title: b.Title, Author: b.Author, CoverURL: b.CoverURL,
 			Shared: b.Shared, Status: b.Status, PercentComplete: b.PercentComplete,
@@ -144,21 +140,11 @@ type hardcoverRemover interface {
 	DeleteRead(ctx context.Context, readID int64) error
 	UpdateUserBookStatus(ctx context.Context, userBookID int64, statusID int, rating *int, userDate *time.Time, editionID *int64) (hardcover.Entry, error)
 	ClearReadFinishDate(ctx context.Context, readID int64) error
-	UserBookForBook(ctx context.Context, bookID int64) (hardcover.LibraryEntry, bool, error)
-	FindBookByISBN(ctx context.Context, isbn, asin string) (hardcover.BookMatch, bool, error)
 }
-
-// ErrNotInLibrary means the book isn't in the user's Hardcover library,
-// under any book it matches, so Remove has nothing to delete.
-var ErrNotInLibrary = errors.New("this book isn't on your Hardcover shelf, so there's nothing to remove")
 
 // ErrRemovePlanChanged means what Remove would do now differs from what
 // the confirm dialog showed, or no plan was confirmed: nothing was deleted.
 var ErrRemovePlanChanged = errors.New("what Remove would delete has changed since you looked: open Remove again")
-
-// ErrAmbiguousEntry means the user's library has entries on more than one
-// Hardcover book this audiobook may be, so Remove won't pick one.
-var ErrAmbiguousEntry = errors.New("your Hardcover shelf has this audiobook under more than one book, so I didn't pick one: remove it on hardcover.app")
 
 // ErrNotSyncing means the book isn't set to sync, so Remove doesn't apply
 // (a book already removed is Not wanted).
@@ -182,47 +168,32 @@ func (a *App) remover() (hardcoverRemover, error) {
 type RemovePreview struct {
 	Deletes     []string
 	AlsoDeletes []string
-	// Unlogged is true when the sync logged no write for the book, so
-	// Remove deletes the user's whole library entry, which the sync may
-	// not have made.
-	Unlogged bool
-	// Target is the Hardcover book whose entry an unlogged Remove deletes.
-	TargetTitle, TargetSlug string
-	Token                   string
+	Token       string
 }
 
-// removeKind is what a Remove does: undo the sync's logged writes, or
-// delete the user's whole library entry when nothing was logged.
-type removeKind string
-
-const (
-	removeUndo  removeKind = "undo"
-	removeEntry removeKind = "entry"
-)
-
-// removePlan is what Remove would do for one book now. Its token binds a
-// confirm to the plan the user was shown.
+// removePlan is what Remove would do for one book now: undo these logged
+// writes. Its token binds a confirm to the plan the user was shown.
 type removePlan struct {
-	asin  string
-	kind  removeKind
-	acts  []state.SyncAction // removeUndo
-	entry hardcover.LibraryEntry
+	asin string
+	acts []state.SyncAction
 }
 
 func (p removePlan) token() string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%d|%d", p.asin, p.kind, p.entry.ID, p.entry.BookID)
+	fmt.Fprint(h, p.asin)
 	for _, act := range p.acts {
 		fmt.Fprintf(h, "|%d:%s:%d", act.ID, act.Kind, act.UserBookID)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
-// planRemove works out, read-only, what Remove would do for asin. It
-// checks the local record first: the book must be in the library and set
-// to sync, so a removed (Not wanted) or unknown book is refused before
-// anything on Hardcover is read or changed.
-func (a *App) planRemove(ctx context.Context, hc hardcoverRemover, asin string) (removePlan, error) {
+// planRemove works out what Remove would do for asin. It checks the local
+// record before anything else: the book must be in the library, set to
+// sync and have writes the sync logged. Remove only ever undoes the
+// sync's own writes, so a book it never wrote, an unknown book, or one
+// already removed (Not wanted, log cleared) is refused before Hardcover is
+// read or changed.
+func (a *App) planRemove(asin string) (removePlan, error) {
 	rb, err := a.store.ReviewBook(asin)
 	if err != nil {
 		return removePlan{}, err
@@ -237,92 +208,24 @@ func (a *App) planRemove(ctx context.Context, hc hardcoverRemover, asin string) 
 	if err != nil {
 		return removePlan{}, err
 	}
-	if len(acts) > 0 {
-		return removePlan{asin: asin, kind: removeUndo, acts: acts}, nil
+	if len(acts) == 0 {
+		return removePlan{}, ErrNothingToRemove
 	}
-	entry, err := a.libraryEntry(ctx, hc, asin)
-	if err != nil {
-		return removePlan{}, err
-	}
-	return removePlan{asin: asin, kind: removeEntry, entry: entry}, nil
-}
-
-// libraryEntry finds the user's own library entry for asin, for Remove on
-// a book the sync logged no write for. It looks, read-only, under the book
-// the ASIN is synced to and the book Hardcover links the ASIN to, since
-// Hardcover can merge or move books after the sync matched one. An edition
-// record's book is only used when the book has no match, because after a
-// manual re-match it can be stale. Entries on two different books are
-// refused rather than guessed between.
-func (a *App) libraryEntry(ctx context.Context, hc hardcoverRemover, asin string) (hardcover.LibraryEntry, error) {
-	var candidates []int64
-	add := func(id int64) {
-		if id != 0 && !slices.Contains(candidates, id) {
-			candidates = append(candidates, id)
-		}
-	}
-	bs, err := a.store.Get(asin)
-	if err != nil {
-		return hardcover.LibraryEntry{}, err
-	}
-	if bs != nil && bs.HardcoverBookID != nil && !bs.Unmatched {
-		add(*bs.HardcoverBookID)
-	} else if rec, err := a.store.Edition(asin); err != nil {
-		return hardcover.LibraryEntry{}, err
-	} else if rec != nil {
-		add(rec.BookID)
-	}
-	m, found, err := hc.FindBookByISBN(ctx, "", asin)
-	if err != nil {
-		return hardcover.LibraryEntry{}, err
-	}
-	if found {
-		add(m.BookID)
-	}
-	var hits []hardcover.LibraryEntry
-	for _, bookID := range candidates {
-		e, ok, err := hc.UserBookForBook(ctx, bookID)
-		if err != nil {
-			return hardcover.LibraryEntry{}, err
-		}
-		if ok {
-			hits = append(hits, e)
-		}
-	}
-	switch len(hits) {
-	case 0:
-		return hardcover.LibraryEntry{}, ErrNotInLibrary
-	case 1:
-		return hits[0], nil
-	}
-	return hardcover.LibraryEntry{}, ErrAmbiguousEntry
+	return removePlan{asin: asin, acts: acts}, nil
 }
 
 // PreviewRemove describes what Remove(asin) would delete, with the token
 // to confirm it.
 func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, error) {
+	plan, err := a.planRemove(asin)
+	if err != nil {
+		return RemovePreview{}, err
+	}
 	hc, err := a.remover()
 	if err != nil {
 		return RemovePreview{}, err
 	}
-	plan, err := a.planRemove(ctx, hc, asin)
-	if err != nil {
-		return RemovePreview{}, err
-	}
 	p := RemovePreview{Deletes: []string{}, AlsoDeletes: []string{}, Token: plan.token()}
-	if plan.kind == removeEntry {
-		d, err := hc.UserBookDetails(ctx, plan.entry.ID)
-		if err != nil {
-			return RemovePreview{}, err
-		}
-		if d == nil {
-			return RemovePreview{}, ErrNotInLibrary
-		}
-		p.Unlogged, p.TargetTitle, p.TargetSlug = true, plan.entry.Title, plan.entry.Slug
-		p.Deletes = append(p.Deletes, "the book from your Hardcover library")
-		p.AlsoDeletes = entryData(d)
-		return p, nil
-	}
 	var insert *state.SyncAction
 	for i := len(plan.acts) - 1; i >= 0; i-- {
 		switch plan.acts[i].Kind {
@@ -388,32 +291,10 @@ func userData(acts []state.SyncAction, d *hardcover.UserBookDetails) []string {
 	return out
 }
 
-// entryData lists everything on an entry the sync didn't log.
-func entryData(d *hardcover.UserBookDetails) []string {
-	out := []string{}
-	if d.Rating != nil {
-		out = append(out, fmt.Sprintf("your %s-star rating", strconv.FormatFloat(*d.Rating, 'f', -1, 64)))
-	}
-	if d.HasReview {
-		out = append(out, "your review")
-	}
-	if d.HasNotes {
-		out = append(out, "your private notes")
-	}
-	switch n := len(d.ReadIDs); {
-	case n == 1:
-		out = append(out, "its read, with its dates")
-	case n > 1:
-		out = append(out, fmt.Sprintf("its %d reads, with their dates", n))
-	}
-	return out
-}
-
 // Remove carries out the plan PreviewRemove showed, named by token, and
 // nothing else: when the plan has changed it returns ErrRemovePlanChanged
-// and changes nothing. A logged plan undoes the sync's writes, newest
-// first; an unlogged one deletes the user's library entry. Either way the
-// book's log and sync state are then forgotten and it is marked Not wanted,
+// and changes nothing. It undoes the sync's logged writes, newest first,
+// then forgets the log and the book's sync state and marks it Not wanted,
 // so a second Remove is refused instead of doing more. When a sync is
 // running, it waits up to 20s for it to finish first. Rows already gone on
 // Hardcover count as removed. A Hardcover error stops the walk and keeps
@@ -426,26 +307,19 @@ func (a *App) Remove(ctx context.Context, asin, token string) error {
 	}
 	defer a.running.Unlock()
 
-	hc, err := a.remover()
-	if err != nil {
-		return err
-	}
-	plan, err := a.planRemove(ctx, hc, asin)
+	plan, err := a.planRemove(asin)
 	if err != nil {
 		return err
 	}
 	if token == "" || plan.token() != token {
 		return ErrRemovePlanChanged
 	}
-	switch plan.kind {
-	case removeUndo:
-		for i := len(plan.acts) - 1; i >= 0; i-- {
-			if err := undo(ctx, hc, plan.acts[i]); err != nil {
-				return fmt.Errorf("remove %q from Hardcover: %w", asin, err)
-			}
-		}
-	case removeEntry:
-		if err := hc.DeleteUserBook(ctx, plan.entry.ID); err != nil {
+	hc, err := a.remover()
+	if err != nil {
+		return err
+	}
+	for i := len(plan.acts) - 1; i >= 0; i-- {
+		if err := undo(ctx, hc, plan.acts[i]); err != nil {
 			return fmt.Errorf("remove %q from Hardcover: %w", asin, err)
 		}
 	}

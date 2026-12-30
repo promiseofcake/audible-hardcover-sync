@@ -281,6 +281,10 @@ wanted**, with title search and select-all for bulk choices.
   sync doesn't add it again; set it back to Sync to re-add it. If your own rating, review, notes or reads would go too, the
   confirmation says so before anything is deleted. Anything you added on
   Hardcover yourself is otherwise left alone.
+  Remove only undoes writes the sync logged: a book that was already on
+  your Hardcover shelf, or synced before the log existed, has no Remove.
+  It does exactly what the confirmation showed; if the book's log changed
+  in between, nothing is deleted and you're asked to open Remove again.
 
 Your decisions survive **Reset sync history**.
 
@@ -301,7 +305,7 @@ library.
 
 - **Editions** lists synced books whose audiobook edition is missing on
   Hardcover, or isn't linked to your Audible copy. Books synced before this
-  version are checked a few at a time, 25 per sync, and books still
+  version are checked a few at a time, 10 per sync, and books still
   missing one are checked again weekly, since anyone can add it. **Add from Audible**
   imports the audiobook as an edition of the book it's matched to, next to
   its ebook and print editions. **View on Hardcover** opens the book, where

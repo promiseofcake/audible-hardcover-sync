@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import type { RemovePreview } from '../types'
 import { Button, Notice } from './ui'
 import { errorMessage } from './uiStyles'
-import { hardcoverBookUrl } from '../api'
 
 interface RemoveDialogProps {
   title: string
@@ -45,26 +44,7 @@ export default function RemoveDialog({ title, preview, onConfirm, onCancel }: Re
         className="bg-panel border border-line rounded-xl p-5 sm:p-6 shadow-lg w-full max-w-md max-h-full overflow-y-auto flex flex-col gap-3"
       >
         <h2 className="font-serif text-xl font-semibold">Remove “{title}” from Hardcover?</h2>
-        {preview.unlogged && (
-          <p className="text-sm text-burgundy font-semibold">
-            The sync didn't add this entry, so this deletes your own Hardcover entry for the book, with everything on it.
-            It can't be undone.
-          </p>
-        )}
-        {preview.unlogged && preview.targetTitle && (
-          <p className="text-sm">
-            It's your entry for{' '}
-            {preview.targetSlug ? (
-              <a className="underline" href={hardcoverBookUrl(preview.targetSlug)} target="_blank" rel="noreferrer">
-                “{preview.targetTitle}”
-              </a>
-            ) : (
-              <>“{preview.targetTitle}”</>
-            )}{' '}
-            on Hardcover.
-          </p>
-        )}
-        {!preview.unlogged && preview.deletes.length > 0 && (
+        {preview.deletes.length > 0 && (
           <>
             <p className="text-sm">This deletes what the sync added:</p>
             <ul className="list-disc pl-5 text-sm">
@@ -76,9 +56,7 @@ export default function RemoveDialog({ title, preview, onConfirm, onCancel }: Re
         )}
         {preview.alsoDeletes.length > 0 && (
           <>
-            <p className="text-sm text-burgundy font-semibold">
-              {preview.unlogged ? 'That includes:' : 'This also deletes things you added on Hardcover:'}
-            </p>
+            <p className="text-sm text-burgundy font-semibold">This also deletes things you added on Hardcover:</p>
             <ul className="list-disc pl-5 text-sm text-burgundy">
               {preview.alsoDeletes.map((d) => (
                 <li key={d}>{d}</li>

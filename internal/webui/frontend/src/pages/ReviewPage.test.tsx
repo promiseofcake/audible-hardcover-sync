@@ -97,18 +97,6 @@ describe('ReviewPage', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
   })
 
-  it('says plainly when the book is not on the Hardcover shelf', async () => {
-    mockList()
-    vi.spyOn(api, 'previewRemove').mockRejectedValue(new Error("this book isn't on your Hardcover shelf, so there's nothing to remove"))
-    const user = userEvent.setup()
-    render(<ReviewPage />)
-    await user.click(await screen.findByRole('tab', { name: 'Synced' }))
-    await screen.findByText('Hyperion')
-    await user.click(screen.getByRole('button', { name: 'Remove from Hardcover' }))
-    expect(await screen.findByText("This book isn't on your Hardcover shelf, so there's nothing to remove.")).toBeInTheDocument()
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-  })
-
   it('keeps the book when the dialog is cancelled', async () => {
     mockList()
     vi.spyOn(api, 'previewRemove').mockResolvedValue({ deletes: ['Your library entry'], alsoDeletes: [], token: 'plan-1' })

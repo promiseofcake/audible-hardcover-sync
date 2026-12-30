@@ -111,11 +111,6 @@ func (s *Server) handleReviewDecision(w http.ResponseWriter, r *http.Request) {
 type removePreviewDTO struct {
 	Deletes     []string `json:"deletes"`
 	AlsoDeletes []string `json:"alsoDeletes"`
-	// Unlogged: the sync didn't add this entry, so Remove deletes the
-	// user's own entry.
-	Unlogged    bool   `json:"unlogged"`
-	TargetTitle string `json:"targetTitle,omitempty"`
-	TargetSlug  string `json:"targetSlug,omitempty"`
 	// Token names this plan; Remove needs it back to act.
 	Token string `json:"token"`
 }
@@ -123,9 +118,9 @@ type removePreviewDTO struct {
 // removeStatus maps a Remove error to an HTTP status.
 func removeStatus(err error) int {
 	switch {
-	case errors.Is(err, app.ErrNothingToRemove), errors.Is(err, app.ErrNotInLibrary), errors.Is(err, state.ErrUnknownASIN):
+	case errors.Is(err, app.ErrNothingToRemove), errors.Is(err, state.ErrUnknownASIN):
 		return http.StatusNotFound
-	case errors.Is(err, app.ErrRemovePlanChanged), errors.Is(err, app.ErrAmbiguousEntry), errors.Is(err, app.ErrNotSyncing):
+	case errors.Is(err, app.ErrRemovePlanChanged), errors.Is(err, app.ErrNotSyncing):
 		return http.StatusConflict
 	case errors.Is(err, app.ErrSyncRunning):
 		return http.StatusConflict
@@ -144,8 +139,7 @@ func (s *Server) handleRemovePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, removeStatus(err), err)
 		return
 	}
-	dto := removePreviewDTO{Deletes: p.Deletes, AlsoDeletes: p.AlsoDeletes, Unlogged: p.Unlogged,
-		TargetTitle: p.TargetTitle, TargetSlug: p.TargetSlug, Token: p.Token}
+	dto := removePreviewDTO{Deletes: p.Deletes, AlsoDeletes: p.AlsoDeletes, Token: p.Token}
 	if dto.Deletes == nil {
 		dto.Deletes = []string{}
 	}
