@@ -112,3 +112,25 @@ describe('AddFromAudible landed elsewhere', () => {
     expect(onAdded).not.toHaveBeenCalled()
   })
 })
+
+describe('ResolvePanel Not wanted', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    vi.spyOn(api, 'searchHardcover').mockResolvedValue([])
+  })
+
+  it('offers Not wanted and calls it', async () => {
+    const onNotWanted = vi.fn()
+    const user = userEvent.setup()
+    render(<ResolvePanel book={book} onConfirm={() => {}} onNotWanted={onNotWanted} />)
+    await user.click(screen.getByRole('button', { name: 'Not wanted' }))
+    expect(onNotWanted).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays available while the search fails', async () => {
+    vi.spyOn(api, 'searchHardcover').mockRejectedValue(new Error('down'))
+    render(<ResolvePanel book={book} onConfirm={() => {}} onNotWanted={() => {}} />)
+    await screen.findByRole('alert')
+    expect(screen.getByRole('button', { name: 'Not wanted' })).toBeInTheDocument()
+  })
+})

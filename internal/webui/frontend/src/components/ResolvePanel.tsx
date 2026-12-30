@@ -5,6 +5,7 @@ import CoverThumb from './CoverThumb'
 import ResultCard, { ResultSkeleton } from './ResultCard'
 import { rankResults, searchPrefill } from '../match'
 import AddFromAudible from './AddFromAudible'
+import { Button } from './ui'
 
 interface ResolvePanelProps {
   book: UnmatchedBook
@@ -12,9 +13,12 @@ interface ResolvePanelProps {
   confirming?: boolean
   // Called after Hardcover imported the book from Audible and it was matched.
   onImported?: (result: AudibleImportResult) => void
+  // Marks the book Not wanted, so it leaves Matches and the sync skips it.
+  onNotWanted?: () => void
+  notWantedBusy?: boolean
 }
 
-export default function ResolvePanel({ book, onConfirm, confirming = false, onImported }: ResolvePanelProps) {
+export default function ResolvePanel({ book, onConfirm, confirming = false, onImported, onNotWanted, notWantedBusy = false }: ResolvePanelProps) {
   const { query, setQuery, results, loading, error } = useDebouncedSearch(book.asin, searchPrefill(book))
   const { ranked, bestFound } = useMemo(() => rankResults(results, book.title, book.author), [results, book.title, book.author])
 
@@ -78,6 +82,17 @@ export default function ResolvePanel({ book, onConfirm, confirming = false, onIm
             initiallyPending={book.importPending}
             onAdded={onImported}
           />
+        </div>
+      )}
+
+      {onNotWanted && (
+        <div className="mt-6 pt-4 border-t border-line flex flex-col gap-2 items-start">
+          <p className="text-sm text-muted">
+            Don't want this one on Hardcover? Mark it Not wanted and the sync leaves it alone. You can change that on Review.
+          </p>
+          <Button kind="secondary" busy={notWantedBusy} onClick={onNotWanted}>
+            Not wanted
+          </Button>
         </div>
       )}
     </div>

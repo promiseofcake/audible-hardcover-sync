@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AudibleImportResult, Status, UnmatchedBook } from '../types'
-import { fetchUnmatched, fetchUnmatchedDetail, resolveMatch } from '../api'
+import { fetchUnmatched, fetchUnmatchedDetail, resolveMatch, setReviewDecision } from '../api'
 import Shelf from '../components/Shelf'
 import ResolvePanel from '../components/ResolvePanel'
 import Toast from '../components/Toast'
@@ -58,6 +58,25 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {} }:
     }
   }
 
+  const [markingNotWanted, setMarkingNotWanted] = useState(false)
+  const handleNotWanted = async () => {
+    if (selectedAsin === null) return
+    setMarkingNotWanted(true)
+    setError(null)
+    try {
+      await setReviewDecision([selectedAsin], 'not_wanted')
+      const title = selectedBook?.title
+      setToast(title ? `Marked “${title}” Not wanted.` : 'Marked Not wanted.')
+      setSelectedAsin(null)
+      await reloadShelf()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(`Couldn't mark it Not wanted — ${message}. Try again.`)
+    } finally {
+      setMarkingNotWanted(false)
+    }
+  }
+
   const handleImported = async (result: AudibleImportResult) => {
     const title = selectedBook?.title
     const added = title ? `Added “${title}” to Hardcover from Audible` : 'Added to Hardcover from Audible'
@@ -106,7 +125,14 @@ export default function MatchesPage({ status = null, onSyncStarted = () => {} }:
           )}
           {selectedBook !== null && (
             <div ref={panelRef} className="scroll-mt-4 min-w-0">
-              <ResolvePanel book={selectedBook} onConfirm={handleConfirm} confirming={confirming} onImported={handleImported} />
+              <ResolvePanel
+                book={selectedBook}
+                onConfirm={handleConfirm}
+                confirming={confirming}
+                onImported={handleImported}
+                onNotWanted={handleNotWanted}
+                notWantedBusy={markingNotWanted}
+              />
             </div>
           )}
         </div>
