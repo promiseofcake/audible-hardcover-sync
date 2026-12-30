@@ -483,3 +483,62 @@ func TestImportQueue_PendingChecksDontUseTheFailureBudget(t *testing.T) {
 		t.Errorf("item = %+v, want checking again with 1 failure", it)
 	}
 }
+
+func TestImportQueue_BookStaysFreeWhileWaitingForASync(t *testing.T) {
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
+	imp := &fakeImporter{res: hardcover.AudibleImport{BookID: 10, EditionID: 55, Linked: true}}
+	gate := make(chan struct{})
+	srv := New(store, imp).WithService(&fakeService{exclusiveGate: gate}, context.Background(), nil)
+	srv.testImporter = imp
+	postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	done := make(chan struct{})
+	go func() { drain(srv); close(done) }()
+	// The worker now waits for the sync lock. The book can still be changed.
+	time.Sleep(20 * time.Millisecond)
+	release, busy := srv.claimBook("B08GB58KD5", "decision")
+	if busy != "" {
+		t.Errorf("book busy with %q while the import waits for a sync, want free", busy)
+	}
+	release()
+	close(gate)
+	<-done
+	if it := queued(t, store, "B08GB58KD5"); it.Status != state.ImportDone {
+		t.Errorf("item = %+v, want done", it)
+	}
+}
+
+func TestImportQueue_SentImportIsFollowedEvenIfNotWanted(t *testing.T) {
+	old := importPendingRecheck
+	importPendingRecheck = -time.Second
+	t.Cleanup(func() { importPendingRecheck = old })
+	store := newTestStore(t)
+	store.Upsert(state.BookState{ASIN: "B08GB58KD5", Title: "Dune", Unmatched: true})
+	store.SeeReviewBook(state.ReviewBook{ASIN: "B08GB58KD5"})
+	imp := &fakeImporter{res: hardcover.AudibleImport{Pending: true}}
+	srv := New(store, imp)
+	postImport(t, srv, `{"asin":"B08GB58KD5"}`)
+	srv.runNextImport(context.Background()) // sent, still fetching
+	store.SetDecision([]string{"B08GB58KD5"}, state.DecisionNotWanted)
+	imp.res = hardcover.AudibleImport{BookID: 10, EditionID: 55, Linked: true}
+	srv.runNextImport(context.Background())
+	if it := queued(t, store, "B08GB58KD5"); it.Status != state.ImportDone || len(imp.checks) != 1 {
+		t.Errorf("item = %+v, checks = %d; want it checked to the end", it, len(imp.checks))
+	}
+}
+
+func TestImportQueue_PlacesCountSentChecksAhead(t *testing.T) {
+	store := newTestStore(t)
+	for _, a := range []string{"B000000001", "B000000002"} {
+		store.Upsert(state.BookState{ASIN: a, Title: a, Unmatched: true})
+	}
+	store.SetPendingImport("B000000001", nil) // sent before: queued as a check
+	srv := New(store, &fakeImporter{})
+	postImport(t, srv, `{"asin":"B000000001"}`)
+	time.Sleep(time.Millisecond)
+	postImport(t, srv, `{"asin":"B000000002"}`)
+	q, _ := srv.importQueueDTO()
+	if q.Checking != 1 || q.Items[0].Position != 0 || q.Items[1].Position != 2 {
+		t.Errorf("queue = %+v, want the check unnumbered and the next import #2", q)
+	}
+}

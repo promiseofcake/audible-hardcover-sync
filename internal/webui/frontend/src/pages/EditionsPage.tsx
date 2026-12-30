@@ -91,9 +91,11 @@ export default function EditionsPage({ reloadKey = 0, onLoaded }: EditionsPagePr
       setPreview(null)
       let msg =
         res.added === 0
-          ? 'Nothing new to queue: those audiobooks are already waiting.'
+          ? 'Nothing was queued: those books changed since you looked, or are already waiting.'
           : `Queued ${plural(res.added, 'audiobook', 'audiobooks')} to add from Audible, one at a time.`
-      if (res.skipped > 0) msg += ` ${plural(res.skipped, 'book was', 'books were')} left out because ${res.skipped === 1 ? 'it' : 'they'} changed since you looked.`
+      if (res.added > 0 && res.skipped > 0) {
+        msg += ` ${plural(res.skipped, 'book was', 'books were')} left out because ${res.skipped === 1 ? 'it' : 'they'} changed since you looked.`
+      }
       setToast(msg)
       await queue?.refresh()
     } catch (err) {

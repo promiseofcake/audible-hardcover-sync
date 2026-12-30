@@ -100,7 +100,20 @@ func scanImport(scan func(dest ...any) error) (ImportItem, error) {
 	return it, nil
 }
 
-func nowText() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+// queueTimeLayout writes queue times at a fixed width, so the database
+// orders and compares them as text correctly (RFC3339Nano drops trailing
+// zeros, which breaks that).
+const queueTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+func queueTime(t time.Time) string { return t.UTC().Format(queueTimeLayout) }
+
+func nowText() string { return queueTime(time.Now()) }
+
+// sentStatus is the status a newly queued book starts in, given its ASIN as
+// the parameter: Checking when an import of it was already sent and isn't
+// confirmed (a pending import is recorded), so it is only checked and
+// can't be cancelled; Queued otherwise.
+const sentStatus = `(CASE WHEN EXISTS (SELECT 1 FROM pending_imports p WHERE p.asin = ?) THEN 'checking' ELSE 'queued' END)`
 
 // EnqueueImport adds an import to the end of the queue. A finished item for
 // the same book is replaced; a waiting or running one is kept, and added is
@@ -109,7 +122,7 @@ func (s *Store) EnqueueImport(it ImportItem) (added bool, err error) {
 	now := nowText()
 	res, err := s.db.Exec(`
 		INSERT INTO import_queue (asin, title, author, book_id, matched, match_book_id, status, queued_at, updated_at, next_try_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, `+sentStatus+`, ?, ?, ?)
 		ON CONFLICT(asin) DO UPDATE SET
 			title = excluded.title, author = excluded.author, book_id = excluded.book_id,
 			matched = excluded.matched, match_book_id = excluded.match_book_id,
@@ -117,7 +130,7 @@ func (s *Store) EnqueueImport(it ImportItem) (added bool, err error) {
 			slug = '', linked = 0, attempts = 0, failures = 0, queued_at = excluded.queued_at,
 			updated_at = excluded.updated_at, next_try_at = excluded.next_try_at
 		WHERE import_queue.status NOT IN ('queued', 'checking', 'running')`,
-		it.ASIN, it.Title, it.Author, it.BookID, boolToInt(it.Matched), it.MatchBookID, ImportQueued, now, now, now)
+		it.ASIN, it.Title, it.Author, it.BookID, boolToInt(it.Matched), it.MatchBookID, it.ASIN, now, now, now)
 	if err != nil {
 		return false, fmt.Errorf("queue import %q: %w", it.ASIN, err)
 	}
@@ -166,14 +179,14 @@ func (s *Store) NextImport(now time.Time) (*ImportItem, error) {
 	it, err := scanImport(tx.QueryRow(`
 		SELECT `+importColumns+` FROM import_queue
 		WHERE status IN ('queued', 'checking') AND next_try_at <= ?
-		ORDER BY queued_at, asin LIMIT 1`, now.UTC().Format(time.RFC3339Nano)).Scan)
+		ORDER BY queued_at, asin LIMIT 1`, queueTime(now)).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("next import: %w", err)
 	}
-	if _, err := tx.Exec(`UPDATE import_queue SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE asin = ?`,
+	if _, err := tx.Exec(`UPDATE import_queue SET status = 'running', attempts = attempts + 1, message = '', updated_at = ? WHERE asin = ?`,
 		nowText(), it.ASIN); err != nil {
 		return nil, fmt.Errorf("start import %q: %w", it.ASIN, err)
 	}
@@ -182,6 +195,7 @@ func (s *Store) NextImport(now time.Time) (*ImportItem, error) {
 	}
 	it.Status = ImportRunning
 	it.Attempts++
+	it.Message = ""
 	return &it, nil
 }
 
@@ -211,7 +225,7 @@ func (s *Store) RetryImport(asin string, next time.Time, message string, failed 
 			failures = CASE WHEN ? THEN failures + 1 ELSE 0 END,
 			message = ?, next_try_at = ?, updated_at = ?
 		WHERE asin = ? AND status = 'running'`,
-		failed, message, next.UTC().Format(time.RFC3339Nano), nowText(), asin)
+		failed, message, queueTime(next), nowText(), asin)
 	if err != nil {
 		return fmt.Errorf("retry import %q: %w", asin, err)
 	}
@@ -380,10 +394,10 @@ func (s *Store) EnqueueImports(items []ImportItem) (added int, err error) {
 	now := time.Now().UTC()
 	for i, it := range items {
 		// Keep the order they were given in.
-		at := now.Add(time.Duration(i) * time.Microsecond).Format(time.RFC3339Nano)
+		at := queueTime(now.Add(time.Duration(i) * time.Microsecond))
 		res, err := tx.Exec(`
 			INSERT INTO import_queue (asin, title, author, book_id, matched, match_book_id, status, queued_at, updated_at, next_try_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, `+sentStatus+`, ?, ?, ?)
 			ON CONFLICT(asin) DO UPDATE SET
 				title = excluded.title, author = excluded.author, book_id = excluded.book_id,
 				matched = excluded.matched, match_book_id = excluded.match_book_id,
@@ -391,7 +405,7 @@ func (s *Store) EnqueueImports(items []ImportItem) (added int, err error) {
 				slug = '', linked = 0, attempts = 0, failures = 0, queued_at = excluded.queued_at,
 				updated_at = excluded.updated_at, next_try_at = excluded.next_try_at
 			WHERE import_queue.status NOT IN ('queued', 'checking', 'running')`,
-			it.ASIN, it.Title, it.Author, it.BookID, boolToInt(it.Matched), it.MatchBookID, ImportQueued, at, at, at)
+			it.ASIN, it.Title, it.Author, it.BookID, boolToInt(it.Matched), it.MatchBookID, it.ASIN, at, at, at)
 		if err != nil {
 			return 0, fmt.Errorf("queue import %q: %w", it.ASIN, err)
 		}
@@ -405,4 +419,25 @@ func (s *Store) EnqueueImports(items []ImportItem) (added int, err error) {
 		return 0, fmt.Errorf("queue imports: %w", err)
 	}
 	return added, nil
+}
+
+// QueueUnfollowedPendingImports queues a check for every pending import
+// the queue isn't following (sent before the queue existed, or whose item
+// was removed), so it is checked and finished rather than left pending.
+func (s *Store) QueueUnfollowedPendingImports() (int, error) {
+	now := nowText()
+	res, err := s.db.Exec(`
+		INSERT INTO import_queue (asin, title, author, book_id, matched, match_book_id, status, queued_at, updated_at, next_try_at)
+		SELECT p.asin, COALESCE(s.title, ''), COALESCE(s.author, ''), p.book_id,
+		       CASE WHEN s.unmatched = 0 AND s.hardcover_book_id IS NOT NULL THEN 1 ELSE 0 END,
+		       CASE WHEN s.unmatched = 0 THEN COALESCE(s.hardcover_book_id, 0) ELSE 0 END,
+		       'checking', ?, ?, ?
+		FROM pending_imports p
+		JOIN sync_state s ON s.asin = p.asin
+		WHERE NOT EXISTS (SELECT 1 FROM import_queue q WHERE q.asin = p.asin)`, now, now, now)
+	if err != nil {
+		return 0, fmt.Errorf("queue unfollowed pending imports: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
 }

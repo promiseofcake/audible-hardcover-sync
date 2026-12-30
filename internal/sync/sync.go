@@ -514,8 +514,8 @@ func pickCleanChecks(store *state.Store, items []audible.LibraryItem) (map[strin
 
 // cleanMatch looks up a book held by "Confirm unsure books" (shared books
 // stay held) and reports whether it matches cleanly: an audiobook edition
-// found by an identifier (the ASIN, its Audible link or the ISBN), by a
-// Strict title and author match, or on the book the user matched by hand.
+// found by an identifier (the ASIN, its Audible link or the ISBN), or by a
+// Strict title and author match.
 // Lookups only read, and come out of a budget.
 func cleanMatch(ctx context.Context, d Deps, item audible.LibraryItem, prior *state.BookState) (hardcover.BookMatch, bool, error) {
 	if d.SyncMode != ModeConfirmUnsure || item.Shared || !d.cleanPick[item.ASIN] {
@@ -533,8 +533,8 @@ func cleanMatch(ctx context.Context, d Deps, item audible.LibraryItem, prior *st
 		}
 		return hardcover.BookMatch{}, false, err
 	}
-	manual := prior != nil && prior.HardcoverBookID != nil && !prior.Unmatched
-	clean := m.BookID != 0 && m.Audiobook && !m.EditionUnknown && (m.Exact || m.ASINLinked || m.Score >= CleanScore || manual)
+	// An earlier match alone doesn't count: it may have been a loose one.
+	clean := m.BookID != 0 && m.Audiobook && !m.EditionUnknown && (m.Exact || m.ASINLinked || m.Score >= CleanScore)
 	return m, clean, nil
 }
 

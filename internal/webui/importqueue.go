@@ -48,6 +48,11 @@ func (s *Server) StartImportQueue(ctx context.Context) {
 	} else if n > 0 {
 		slog.Info("resuming imports from before the restart", "count", n)
 	}
+	if n, err := s.store.QueueUnfollowedPendingImports(); err != nil {
+		slog.Error("queue pending imports", "error", err)
+	} else if n > 0 {
+		slog.Info("checking imports sent earlier", "count", n)
+	}
 	go s.runImportQueue(ctx)
 }
 
@@ -112,19 +117,29 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 		logImportOutcome(out)
 	}
 
-	release, busy := s.claimBook(it.ASIN, "import")
-	if busy != "" {
-		retry(importBusyRetry, "Waiting while this book is being changed", false)
-		return
-	}
-	defer release()
-
 	if !s.importStillWanted(it, retry, finish) {
 		return
 	}
 
 	var body any
+	// handled means run already put the item back or finished it.
+	handled := false
 	run := func() error {
+		// The book is claimed only once the sync lock is held, so while
+		// the import waits for a sync the user can still change the book.
+		release, busy := s.claimBook(it.ASIN, "import")
+		if busy != "" {
+			retry(importBusyRetry, "Waiting while this book is being changed", false)
+			handled = true
+			return nil
+		}
+		defer release()
+		_ = s.store.SetImportMessage(it.ASIN, "")
+		// Look again: the book may have changed while the import waited.
+		if !s.importStillWanted(it, retry, finish) {
+			handled = true
+			return nil
+		}
 		now, err := s.currentMatch(it.ASIN)
 		switch {
 		case err != nil:
@@ -141,7 +156,11 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 				body = res
 				return nil
 			}
-			body = fail(http.StatusConflict, "this book's match changed after it was queued, so nothing was imported: press Add again")
+			if p, err := s.store.PendingImport(it.ASIN); err == nil && p != nil {
+				body = fail(http.StatusConflict, "this book's match changed after its import was sent to Hardcover, so the queue stopped following it. It may still finish on Hardcover: check the book on hardcover.app")
+			} else {
+				body = fail(http.StatusConflict, "this book's match changed after it was queued, so nothing was imported: press Add again")
+			}
 		default:
 			actx, cancel := context.WithTimeout(ctx, importAttemptLimit)
 			defer cancel()
@@ -158,10 +177,6 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 			err := s.svc.Exclusive(ctx, run)
 			if errors.Is(err, app.ErrSyncRunning) && ctx.Err() == nil {
 				_ = s.store.SetImportMessage(it.ASIN, "Waiting for the sync to finish")
-				// The sync may have changed the book meanwhile.
-				if !s.importStillWanted(it, retry, finish) {
-					return
-				}
 				continue
 			}
 			if ctx.Err() != nil {
@@ -174,6 +189,9 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 			}
 			break
 		}
+	}
+	if handled {
+		return
 	}
 
 	switch b := body.(type) {
@@ -208,9 +226,14 @@ func (s *Server) runQueuedImport(ctx context.Context, it state.ImportItem) {
 }
 
 // importStillWanted checks, before an import is sent, that the book isn't
-// Not wanted. A decision that can't be read puts the import back to try
+// Not wanted. An import already sent is always followed to its end. A decision that can't be read puts the import back to try
 // later rather than sending it. ok is false when the item was handled.
 func (s *Server) importStillWanted(it state.ImportItem, retry func(time.Duration, string, bool), finish func(state.ImportItem)) bool {
+	if p, err := s.store.PendingImport(it.ASIN); err == nil && p != nil {
+		// Already sent: keep checking it to the end, whatever the book's
+		// choice now. A check only reads Hardcover.
+		return true
+	}
 	rb, err := s.store.ReviewBook(it.ASIN)
 	if err != nil {
 		slog.Error("read review book for import", "asin", it.ASIN, "error", err)
@@ -294,6 +317,11 @@ func (s *Server) importQueueDTO() (importQueueDTO, error) {
 			}
 		case state.ImportChecking:
 			out.Checking++
+			// It runs in queue order with the others, without a place of
+			// its own to show.
+			if !it.NextTryAt.After(now) {
+				line++
+			}
 		case state.ImportRunning:
 			out.Running++
 		case state.ImportDone:

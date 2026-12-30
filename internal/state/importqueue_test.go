@@ -1,6 +1,7 @@
 package state
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -65,8 +66,8 @@ func TestImportQueue_RetryWaitsItsTurn(t *testing.T) {
 		t.Errorf("NextImportDue = %v, %v, %v; want %v", at, ok, err, later)
 	}
 	next, _ := s.NextImport(later.Add(time.Second))
-	if next == nil || next.Attempts != 2 || next.Message != "Hardcover is still fetching it" {
-		t.Errorf("NextImport when due = %+v, want attempt 2 with its message", next)
+	if next == nil || next.Attempts != 2 || next.Message != "" {
+		t.Errorf("NextImport when due = %+v, want attempt 2, its old message cleared", next)
 	}
 }
 
@@ -221,5 +222,73 @@ func TestEnqueueImports_KeepsOrderAndSkipsWaiting(t *testing.T) {
 	}
 	if len(order) != 3 || order[0] != "A2" || order[1] != "A3" || order[2] != "A1" {
 		t.Errorf("order = %v, want A2 A3 A1", order)
+	}
+}
+
+func TestImportQueue_TimesSortAsText(t *testing.T) {
+	// Times whose fraction ends in zeros must still sort and compare in
+	// time order in the database.
+	base := time.Date(2026, 12, 30, 10, 0, 0, 120000, time.UTC)
+	a, b := queueTime(base), queueTime(base.Add(time.Microsecond))
+	if !(a < b) || len(a) != len(b) {
+		t.Errorf("queueTime: %q then %q, want fixed width and ordered", a, b)
+	}
+	s := openTestStore(t)
+	var items []ImportItem
+	for i := 0; i < 40; i++ {
+		items = append(items, ImportItem{ASIN: fmt.Sprintf("A%02d", i)})
+	}
+	if _, err := s.EnqueueImports(items); err != nil {
+		t.Fatal(err)
+	}
+	q, _ := s.ImportQueue()
+	for i, it := range q {
+		if it.ASIN != fmt.Sprintf("A%02d", i) {
+			t.Fatalf("queue order broken at %d: %s", i, it.ASIN)
+		}
+	}
+	if it, err := s.NextImport(time.Now()); err != nil || it == nil || it.ASIN != "A00" {
+		t.Errorf("NextImport = %+v, %v; want A00 due at once", it, err)
+	}
+}
+
+func TestEnqueueImport_SentImportStartsAsChecking(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.SetPendingImport("A1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnqueueImport(ImportItem{ASIN: "A1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnqueueImports([]ImportItem{{ASIN: "A2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if it, _ := s.QueuedImport("A1"); it.Status != ImportChecking {
+		t.Errorf("A1 = %q, want checking: it was sent before", it.Status)
+	}
+	if it, _ := s.QueuedImport("A2"); it.Status != ImportQueued {
+		t.Errorf("A2 = %q, want queued", it.Status)
+	}
+}
+
+func TestQueueUnfollowedPendingImports(t *testing.T) {
+	s := openTestStore(t)
+	id := int64(10)
+	s.Upsert(BookState{ASIN: "A1", Title: "Dune", Status: StatusFinished, HardcoverBookID: &id})
+	s.Upsert(BookState{ASIN: "A2", Title: "Emma", Status: StatusFinished, HardcoverBookID: &id})
+	s.SetPendingImport("A1", &id)
+	s.SetPendingImport("A2", &id)
+	if _, err := s.EnqueueImport(ImportItem{ASIN: "A2"}); err != nil { // followed already
+		t.Fatal(err)
+	}
+	if n, err := s.QueueUnfollowedPendingImports(); err != nil || n != 1 {
+		t.Fatalf("QueueUnfollowedPendingImports = %d, %v; want 1", n, err)
+	}
+	it, _ := s.QueuedImport("A1")
+	if it == nil || it.Status != ImportChecking || !it.Matched || it.MatchBookID != 10 || it.Title != "Dune" {
+		t.Errorf("A1 = %+v, want a check on its match", it)
+	}
+	if n, _ := s.QueueUnfollowedPendingImports(); n != 0 {
+		t.Errorf("second call = %d, want 0", n)
 	}
 }

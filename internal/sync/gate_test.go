@@ -568,3 +568,18 @@ func TestRun_ConfirmUnsureLooksAtEveryBookInTurn(t *testing.T) {
 		t.Errorf("lookups = %d, want at most %d", fh.identifierLookups, maxCleanChecks)
 	}
 }
+
+func TestRun_ConfirmUnsureHoldsAnEarlierLooseMatch(t *testing.T) {
+	// Synced before on a loose title match, then put back to undecided:
+	// the earlier match alone doesn't make it clean.
+	fh := newFakeHardcover()
+	fh.audioEditionByBook[10] = 101
+	store := newTestStore(t)
+	id := int64(10)
+	store.Upsert(state.BookState{ASIN: "B1", Title: "Dune", Status: state.StatusInProgress, PercentComplete: 10, HardcoverBookID: &id})
+	items := []audible.LibraryItem{{ASIN: "B1", Title: "Dune", Author: "Frank Herbert", IsFinished: true, PercentComplete: 100}}
+	res := runMode(t, "confirm_unsure", items, fh, store, &fakeNotifier{})
+	if res.Waiting != 1 || len(fh.inserted) != 0 || len(fh.progress) != 0 {
+		t.Errorf("Result = %+v, inserted %v; want it held", res, fh.inserted)
+	}
+}

@@ -265,7 +265,7 @@ Under **Confirm unsure books**, your own book doesn't wait when its match
 is clean: it syncs like any other. **Confirm every book** holds every book,
 clean or not. Clean means Hardcover has an audiobook edition of it
 found by its ASIN, its Audible link or its ISBN, or by a Strict title and
-author match (0.95), or on the book you matched it to yourself. Up to 25
+author match (0.95). Up to 25
 waiting books are looked up per sync, the ones looked at longest ago first,
 so every book gets its turn. Shared books always wait under the
 Confirm modes.
