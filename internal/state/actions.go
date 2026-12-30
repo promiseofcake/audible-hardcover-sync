@@ -14,7 +14,7 @@ const (
 	ActionInserted    ActionKind = "inserted"     // added the book to the library
 	ActionPromoted    ActionKind = "promoted"     // moved an existing book to a new status
 	ActionReadStarted ActionKind = "read_started" // started a re-listen read
-	// ActionEditionFixed moved the entry, and CreatedReadIDs' reads, from
+	// ActionEditionFixed moved the entry, and MovedReadIDs' reads, from
 	// PrevEditionID to the audiobook edition SetEditionID (Fix editions).
 	ActionEditionFixed ActionKind = "edition_fixed"
 )
@@ -30,7 +30,11 @@ type SyncAction struct {
 	PrevStatusID   int
 	PriorReadIDs   []int64 // read ids present before the write
 	CreatedReadIDs []int64 // read ids the write created
-	Rating         *int    // rating the app sent (inserted/promoted only)
+	// MovedReadIDs are existing reads an edition fix moved to another
+	// edition. Moving a read doesn't make it the app's: the user's own
+	// reads stay theirs, so Remove still lists them as the user's.
+	MovedReadIDs []int64
+	Rating       *int // rating the app sent (inserted/promoted only)
 	// SetEditionID is the audiobook edition a promotion switched the entry
 	// to, and PrevEditionID the one it had before; 0 when there is none.
 	SetEditionID  int64
@@ -52,12 +56,37 @@ CREATE TABLE IF NOT EXISTS sync_actions (
     rating INTEGER,
     at TEXT NOT NULL,
     prev_edition_id INTEGER NOT NULL DEFAULT 0,
-    set_edition_id INTEGER NOT NULL DEFAULT 0
+    set_edition_id INTEGER NOT NULL DEFAULT 0,
+    moved_read_ids TEXT NOT NULL DEFAULT 'null'
 );
 CREATE INDEX IF NOT EXISTS idx_sync_actions_asin ON sync_actions (asin);`
 
 // RecordAction appends a to the log. A zero At is stamped with the current time.
 func (s *Store) RecordAction(a SyncAction) error {
+	return insertAction(s.db, a)
+}
+
+// ReplaceActionKind swaps asin's logged writes of a.Kind for a, in one
+// transaction, so a failure part way can't leave the book with neither.
+func (s *Store) ReplaceActionKind(a SyncAction) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("replace %s action for %q: %w", a.Kind, a.ASIN, err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM sync_actions WHERE asin = ? AND kind = ?`, a.ASIN, string(a.Kind)); err != nil {
+		return fmt.Errorf("replace %s action for %q: %w", a.Kind, a.ASIN, err)
+	}
+	if err := insertAction(tx, a); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("replace %s action for %q: %w", a.Kind, a.ASIN, err)
+	}
+	return nil
+}
+
+func insertAction(db execer, a SyncAction) error {
 	prior, err := json.Marshal(a.PriorReadIDs)
 	if err != nil {
 		return fmt.Errorf("encode prior read ids: %w", err)
@@ -65,6 +94,10 @@ func (s *Store) RecordAction(a SyncAction) error {
 	created, err := json.Marshal(a.CreatedReadIDs)
 	if err != nil {
 		return fmt.Errorf("encode created read ids: %w", err)
+	}
+	moved, err := json.Marshal(a.MovedReadIDs)
+	if err != nil {
+		return fmt.Errorf("encode moved read ids: %w", err)
 	}
 	var rating sql.NullInt64
 	if a.Rating != nil {
@@ -74,13 +107,13 @@ func (s *Store) RecordAction(a SyncAction) error {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	_, err = s.db.Exec(`
+	_, err = db.Exec(`
 		INSERT INTO sync_actions
 			(asin, kind, user_book_id, read_id, prev_status_id, prior_read_ids, created_read_ids, rating, at,
-			 prev_edition_id, set_edition_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 prev_edition_id, set_edition_id, moved_read_ids)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.ASIN, string(a.Kind), a.UserBookID, a.ReadID, a.PrevStatusID, string(prior), string(created),
-		rating, at.UTC().Format(time.RFC3339Nano), a.PrevEditionID, a.SetEditionID)
+		rating, at.UTC().Format(time.RFC3339Nano), a.PrevEditionID, a.SetEditionID, string(moved))
 	if err != nil {
 		return fmt.Errorf("record action for %q: %w", a.ASIN, err)
 	}
@@ -92,7 +125,7 @@ func (s *Store) RecordAction(a SyncAction) error {
 func (s *Store) Actions(asin string) ([]SyncAction, error) {
 	rows, err := s.db.Query(`
 		SELECT id, asin, kind, user_book_id, read_id, prev_status_id, prior_read_ids, created_read_ids, rating, at,
-			prev_edition_id, set_edition_id
+			prev_edition_id, set_edition_id, moved_read_ids
 		FROM sync_actions WHERE asin = ? ORDER BY id`, asin)
 	if err != nil {
 		return nil, fmt.Errorf("list actions for %q: %w", asin, err)
@@ -102,10 +135,10 @@ func (s *Store) Actions(asin string) ([]SyncAction, error) {
 	var out []SyncAction
 	for rows.Next() {
 		var a SyncAction
-		var prior, created, at string
+		var prior, created, moved, at string
 		var rating sql.NullInt64
 		if err := rows.Scan(&a.ID, &a.ASIN, &a.Kind, &a.UserBookID, &a.ReadID, &a.PrevStatusID,
-			&prior, &created, &rating, &at, &a.PrevEditionID, &a.SetEditionID); err != nil {
+			&prior, &created, &rating, &at, &a.PrevEditionID, &a.SetEditionID, &moved); err != nil {
 			return nil, fmt.Errorf("list actions for %q: scan row: %w", asin, err)
 		}
 		if err := json.Unmarshal([]byte(prior), &a.PriorReadIDs); err != nil {
@@ -113,6 +146,14 @@ func (s *Store) Actions(asin string) ([]SyncAction, error) {
 		}
 		if err := json.Unmarshal([]byte(created), &a.CreatedReadIDs); err != nil {
 			return nil, fmt.Errorf("decode created read ids for action %d: %w", a.ID, err)
+		}
+		if err := json.Unmarshal([]byte(moved), &a.MovedReadIDs); err != nil {
+			return nil, fmt.Errorf("decode moved read ids for action %d: %w", a.ID, err)
+		}
+		// Edition fixes logged before moved_read_ids existed kept the
+		// moved reads in created_read_ids. They were moved, not created.
+		if a.Kind == ActionEditionFixed && a.MovedReadIDs == nil {
+			a.MovedReadIDs, a.CreatedReadIDs = a.CreatedReadIDs, nil
 		}
 		if rating.Valid {
 			r := int(rating.Int64)

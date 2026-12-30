@@ -111,6 +111,10 @@ func Open(path string) (*Store, error) {
 		{"sync_actions", "set_edition_id", `INTEGER NOT NULL DEFAULT 0`},
 		{"book_editions", "imported", `INTEGER NOT NULL DEFAULT 0`},
 		{"import_queue", "failures", `INTEGER NOT NULL DEFAULT 0`},
+		{"sync_actions", "moved_read_ids", `TEXT NOT NULL DEFAULT 'null'`},
+		{"edition_fixes", "from_format", `TEXT NOT NULL DEFAULT ''`},
+		{"edition_fixes", "phase", `TEXT NOT NULL DEFAULT ''`},
+		{"edition_fixes", "plan_read_ids", `TEXT NOT NULL DEFAULT 'null'`},
 	} {
 		if err := addColumn(db, c.table, c.name, c.ddl); err != nil {
 			db.Close()

@@ -142,21 +142,29 @@ export interface EditionFix {
   title: string
   author: string
   userBookId: number
-  // The entry's edition (null: none), and whether it is an audiobook too.
+  // The entry's edition before the move (null: none), and its format:
+  // 'audiobook', 'other' (print or ebook), or '' when not known.
   fromEditionId: number | null
-  fromAudiobook?: boolean
+  fromFormat: 'audiobook' | 'other' | ''
   toEditionId: number
-  // created says the app added the entry; false means it was on the shelf before.
+  // created says the app added this very entry; false means it is the user's own.
   created: boolean
   slug?: string
-  status?: 'queued' | 'running' | 'done' | 'skipped' | 'failed' | 'restored'
+  status?: 'queued' | 'running' | 'done' | 'partial' | 'skipped' | 'failed' | 'restored'
   message?: string
+  // For a move under way or part done: reads moved so far, and still to move.
+  movedReads?: number
+  pendingReads?: number
 }
 
 export interface EditionFixPreview {
   books: EditionFix[]
   // Books from entries that were on the shelf before the app, left out.
   ownHidden: number
+  // Books whose entry has no edition: listed, never moved.
+  noEdition: EditionFix[]
+  // The most books one confirm can move.
+  batchLimit: number
 }
 
 export interface EditionFixes {
@@ -164,6 +172,7 @@ export interface EditionFixes {
   queued: number
   running: number
   done: number
+  partial: number
   skipped: number
   failed: number
   restored: number

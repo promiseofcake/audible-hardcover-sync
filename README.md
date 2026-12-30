@@ -365,18 +365,38 @@ library once and lists every book whose entry isn't on the audiobook
 edition linked to your Audible copy. Nothing changes until you press
 **Move**.
 
-- By default only entries the app added are listed. Tick **Include books
-  that were on my shelf before the app** to add your own entries too.
-  Not wanted books are left out.
+- By default only entries the app added are listed: an entry counts as
+  the app's only when its id is one the app logged adding, so a book you
+  deleted and added again by hand is yours. Tick **Include books that
+  were on my shelf before the app** to add your own entries too; without
+  it the server moves none of them. Not wanted books are left out.
+- Every listed book has a tick box. Untick any you put on their edition on
+  purpose. One move takes up to 1,000 books; a longer list has its first
+  1,000 ticked, and the rest show up the next time you look.
+- A book whose entry has no edition at all is listed apart and not moved:
+  it isn't confirmed that Hardcover lets an entry's edition be cleared, so
+  **Put back** couldn't restore "no edition". You can pick its audiobook
+  edition on Hardcover yourself.
 - Moving changes only your library entry, and the reads that were on the
   old edition; reads you put on another edition stay there. Hardcover's
   catalog is never touched, so the token needs no extra scope.
 - Moves run one book at a time on the import queue's worker, after any
   waiting imports, and wait out a running sync. A book whose edition you
-  changed on Hardcover after the preview is left alone.
-- Each move is logged. **Put back** moves the book, and the reads it
-  moved, back to the edition it had, unless you've picked another one
-  since. **Remove from my library** puts it back too.
+  changed on Hardcover after the preview, including one you moved to the
+  audiobook edition yourself, is left alone with nothing to put back. So
+  is a book whose linked audiobook edition changed after you confirmed.
+- Before its first write a move saves the reads it will move. If the app
+  stops part way, or Hardcover answers with an error, the move picks up
+  from what Hardcover shows instead of starting over or claiming it's
+  done. A move where a read didn't go across shows **Needs attention**,
+  with **Retry remaining reads** and **Put back**; **Clear finished** and
+  **Stop waiting moves** leave it alone.
+- Each move is logged as it goes. **Put back** moves the reads it moved,
+  then the book, back to the edition it had, unless you've picked another
+  one since; if it stops part way, pressing it again finishes. **Remove
+  from my library** puts it back too, and still lists any read you added
+  yourself among what it deletes, even one the move put on the audiobook
+  edition.
 - A book whose audiobook isn't on Hardcover, or isn't linked to your
   Audible copy, stays under **Audiobook editions to add**. Once it's
   added there, **Find books to fix** picks it up.

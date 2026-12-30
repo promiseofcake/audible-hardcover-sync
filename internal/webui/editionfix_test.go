@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
@@ -18,7 +19,10 @@ type fakeFixer struct {
 	books  map[int64]hardcover.UserBook // by book id
 	reads  map[int64][]hardcover.ReadEdition
 	failOn string
-	calls  []string
+	// landThenFail makes the named call change Hardcover and still
+	// return an error, as a timeout after the write landed would.
+	landThenFail string
+	calls        []string
 }
 
 func (f *fakeFixer) FetchUserBooks(context.Context) (map[int64]hardcover.UserBook, error) {
@@ -56,6 +60,9 @@ func (f *fakeFixer) SetEntryEdition(_ context.Context, id, edition int64) error 
 	ub := f.books[bookID]
 	ub.EditionID = &edition
 	f.books[bookID] = ub
+	if f.landThenFail == call {
+		return errors.New("timeout")
+	}
 	return nil
 }
 
@@ -202,7 +209,7 @@ func TestEditionFix_PutBack(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("put back = %d %s", rec.Code, rec.Body)
 	}
-	want := []string{"entry 101 edition 7", "read 901 edition 7"}
+	want := []string{"read 901 edition 7", "entry 101 edition 7"}
 	if fmt.Sprint(f.calls) != fmt.Sprint(want) {
 		t.Errorf("calls = %v, want %v", f.calls, want)
 	}
@@ -232,10 +239,10 @@ func TestEditionFix_PutBackLeavesAnEditionTheUserPicked(t *testing.T) {
 
 func TestEditionFix_ResumesAfterRestartAndCancels(t *testing.T) {
 	srv, store, _ := newFixServer(t)
-	postJSON(t, srv, "/api/edition-fixes", `{"books":[
+	postJSON(t, srv, "/api/edition-fixes", `{"includeOwn":true,"books":[
 		{"asin":"A1","userBookId":101,"fromEditionId":7,"toEditionId":10},
 		{"asin":"A2","userBookId":102,"fromEditionId":8,"toEditionId":20}]}`)
-	store.NextEditionFix() // A1 was running when the app stopped
+	store.NextEditionFix() // A1 was running when the app stopped, before any write
 	if n, _ := store.RequeueRunningEditionFixes(); n != 1 {
 		t.Fatalf("requeued = %d", n)
 	}
@@ -257,5 +264,402 @@ func TestEditionFix_RefusesCrossSite(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("cross-site = %d, want 403", rec.Code)
+	}
+}
+
+func (f *fakeFixer) setEntry(bookID, edition int64) {
+	ub := f.books[bookID]
+	ub.EditionID = &edition
+	f.books[bookID] = ub
+}
+
+func (f *fakeFixer) setRead(entry, read, edition int64) {
+	for i, r := range f.reads[entry] {
+		if r.ID == read {
+			f.reads[entry][i].EditionID = &edition
+		}
+	}
+}
+
+func (f *fakeFixer) readOn(entry, read int64) int64 {
+	for _, r := range f.reads[entry] {
+		if r.ID == read {
+			return *r.EditionID
+		}
+	}
+	return 0
+}
+
+const queueA1 = `{"books":[{"asin":"A1","userBookId":101,"fromEditionId":7,"toEditionId":10}]}`
+
+func fixActions(t *testing.T, store *state.Store, asin string) []state.SyncAction {
+	t.Helper()
+	acts, err := store.Actions(asin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []state.SyncAction
+	for _, a := range acts {
+		if a.Kind == state.ActionEditionFixed {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// Review P1 #3, scenario A: the user picks the audiobook edition on
+// Hardcover before the move runs. Nothing is written, and the app doesn't
+// offer to put back a change it didn't make.
+func TestEditionFix_TargetPickedByTheUserIsNotClaimed(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	f.setEntry(1, 10)
+	drainFixes(srv)
+	fx, _ := store.EditionFixFor("A1")
+	if fx.Status != state.FixSkipped || len(f.calls) != 0 || len(fixActions(t, store, "A1")) != 0 {
+		t.Fatalf("fix = %+v calls %v, want skipped, no writes, nothing logged", fx, f.calls)
+	}
+	if rec := postJSON(t, srv, "/api/edition-fixes/A1/put-back", ``); rec.Code != http.StatusConflict || f.readOn(101, 901) != 7 {
+		t.Errorf("put back = %d, want 409 and the user's edition kept", rec.Code)
+	}
+}
+
+// startMove leaves A1 as a restart would find it: marked moving, with its
+// planned reads, and requeued.
+func startMove(t *testing.T, srv *Server, store *state.Store, plan ...int64) {
+	t.Helper()
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	if f, _ := store.NextEditionFix(); f == nil {
+		t.Fatal("nothing queued")
+	}
+	if err := store.StartEditionFixMove("A1", plan); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.RequeueRunningEditionFixes(); n != 1 {
+		t.Fatalf("requeued %d", n)
+	}
+}
+
+// Review P1 #3, scenario B and the restart points it lists: a move that
+// stopped part way is finished from what Hardcover shows, without
+// repeating writes that landed, and logged once.
+func TestEditionFix_ResumesAMoveThatStoppedPartWay(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     func(f *fakeFixer, store *state.Store)
+		wantCalls []string
+	}{
+		{"before any write", func(*fakeFixer, *state.Store) {},
+			[]string{"entry 101 edition 10", "read 901 edition 10", "read 903 edition 10"}},
+		{"after the entry moved", func(f *fakeFixer, _ *state.Store) { f.setEntry(1, 10) },
+			[]string{"read 901 edition 10", "read 903 edition 10"}},
+		{"after one of the reads moved", func(f *fakeFixer, _ *state.Store) { f.setEntry(1, 10); f.setRead(101, 901, 10) },
+			[]string{"read 903 edition 10"}},
+		{"after every write, before logging", func(f *fakeFixer, _ *state.Store) {
+			f.setEntry(1, 10)
+			f.setRead(101, 901, 10)
+			f.setRead(101, 903, 10)
+		}, nil},
+		{"after logging, before the queue recorded it", func(f *fakeFixer, store *state.Store) {
+			f.setEntry(1, 10)
+			f.setRead(101, 901, 10)
+			f.setRead(101, 903, 10)
+			store.ReplaceActionKind(state.SyncAction{ASIN: "A1", Kind: state.ActionEditionFixed, UserBookID: 101, PrevEditionID: 7, SetEditionID: 10, MovedReadIDs: []int64{901, 903}})
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, store, f := newFixServer(t)
+			f.reads[101] = append(f.reads[101], hardcover.ReadEdition{ID: 903, EditionID: i64(7)})
+			startMove(t, srv, store, 901, 903)
+			tc.setup(f, store)
+			drainFixes(srv)
+			if fmt.Sprint(f.calls) != fmt.Sprint(tc.wantCalls) {
+				t.Errorf("calls = %v, want %v", f.calls, tc.wantCalls)
+			}
+			fx, _ := store.EditionFixFor("A1")
+			acts := fixActions(t, store, "A1")
+			if fx.Status != state.FixDone || fmt.Sprint(fx.MovedReadIDs) != "[901 903]" || len(acts) != 1 || fmt.Sprint(acts[0].MovedReadIDs) != "[901 903]" {
+				t.Errorf("fix = %+v actions %+v, want done, both reads moved, logged once", fx, acts)
+			}
+			if f.readOn(101, 902) != 5 {
+				t.Error("the read the user put on edition 5 moved")
+			}
+		})
+	}
+}
+
+// A move that stopped part way, where the user then picked a third
+// edition, is left as it is and flagged; one that hadn't moved anything is
+// simply left alone.
+func TestEditionFix_ResumeLeavesAThirdEditionAlone(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	startMove(t, srv, store, 901)
+	f.setEntry(1, 6)
+	drainFixes(srv)
+	if fx, _ := store.EditionFixFor("A1"); fx.Status != state.FixSkipped || len(f.calls) != 0 {
+		t.Errorf("fix = %+v calls %v, want skipped with nothing written", fx, f.calls)
+	}
+}
+
+// An error from Hardcover doesn't prove the write didn't land.
+func TestEditionFix_EntryWriteThatLandedDespiteAnError(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	f.landThenFail = "entry 101 edition 10"
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	drainFixes(srv)
+	fx, _ := store.EditionFixFor("A1")
+	if fx.Status != state.FixDone || f.readOn(101, 901) != 10 || len(fixActions(t, store, "A1")) != 1 {
+		t.Errorf("fix = %+v, want done with the read moved and the move logged", fx)
+	}
+}
+
+func TestEditionFix_EntryWriteThatFailedCleanlyCanStartOver(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	f.failOn = "entry 101 edition 10"
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	drainFixes(srv)
+	fx, _ := store.EditionFixFor("A1")
+	if fx.Status != state.FixFailed || fx.Phase != state.PhaseNone || len(fixActions(t, store, "A1")) != 0 {
+		t.Fatalf("fix = %+v, want failed, not started, nothing logged", fx)
+	}
+	// It shows in the preview again, and can be queued again.
+	f.failOn = ""
+	if got := decodeJSON[editionFixResponse](t, postJSON(t, srv, "/api/edition-fixes", queueA1)); got.Added != 1 {
+		t.Errorf("queue again = %+v", got)
+	}
+}
+
+// Review P2 #5: a read that won't move leaves the fix needing attention,
+// not done; Clear finished keeps it; Retry moves only what's left, and
+// leaves a read the user has moved meanwhile.
+func TestEditionFix_PartialMoveNeedsAttentionAndRetries(t *testing.T) {
+	for _, failing := range []int64{901, 903} { // the first read, a middle one
+		t.Run(fmt.Sprint(failing), func(t *testing.T) {
+			srv, store, f := newFixServer(t)
+			f.reads[101] = append(f.reads[101], hardcover.ReadEdition{ID: 903, EditionID: i64(7)}, hardcover.ReadEdition{ID: 904, EditionID: i64(7)})
+			f.failOn = fmt.Sprintf("read %d edition 10", failing)
+			postJSON(t, srv, "/api/edition-fixes", queueA1)
+			drainFixes(srv)
+			list := decodeJSON[editionFixesDTO](t, getJSON(t, srv, "/api/edition-fixes"))
+			it := list.Items[0]
+			wantMoved := map[int64]int{901: 0, 903: 1}[failing]
+			if it.Status != state.FixPartial || list.Done != 0 || list.Partial != 1 || it.MovedReads != wantMoved || it.PendingReads != 3-wantMoved {
+				t.Fatalf("list = %+v, want one partial with %d moved", list, wantMoved)
+			}
+			postJSON(t, srv, "/api/edition-fixes/clear", ``)
+			if l := decodeJSON[editionFixesDTO](t, getJSON(t, srv, "/api/edition-fixes")); len(l.Items) != 1 {
+				t.Fatalf("Clear finished dropped the partial fix")
+			}
+			if acts := fixActions(t, store, "A1"); len(acts) != 1 || len(acts[0].MovedReadIDs) != wantMoved {
+				t.Errorf("logged %+v, want the %d moved read(s) recorded for Put back", acts, wantMoved)
+			}
+			// The user moves read 904 themselves before the retry.
+			f.setRead(101, 904, 12)
+			f.failOn, f.calls = "", nil
+			if rec := postJSON(t, srv, "/api/edition-fixes/A1/retry", ``); rec.Code != http.StatusNoContent {
+				t.Fatalf("retry = %d %s", rec.Code, rec.Body)
+			}
+			drainFixes(srv)
+			want := map[int64][]string{
+				901: {"read 901 edition 10", "read 903 edition 10"},
+				903: {"read 903 edition 10"},
+			}[failing]
+			if fmt.Sprint(f.calls) != fmt.Sprint(want) {
+				t.Errorf("retry calls = %v, want %v", f.calls, want)
+			}
+			fx, _ := store.EditionFixFor("A1")
+			if fx.Status != state.FixDone || f.readOn(101, 904) != 12 {
+				t.Errorf("fix = %+v, read 904 on %d; want done and the user's edition kept", fx, f.readOn(101, 904))
+			}
+		})
+	}
+}
+
+func TestEditionFix_PutBackAfterAPartialMove(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	f.reads[101] = append(f.reads[101], hardcover.ReadEdition{ID: 903, EditionID: i64(7)})
+	f.failOn = "read 903 edition 10"
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	drainFixes(srv)
+	f.failOn, f.calls = "", nil
+	if rec := postJSON(t, srv, "/api/edition-fixes/A1/put-back", ``); rec.Code != http.StatusNoContent {
+		t.Fatalf("put back = %d %s", rec.Code, rec.Body)
+	}
+	if want := "[read 901 edition 7 entry 101 edition 7]"; fmt.Sprint(f.calls) != want {
+		t.Errorf("calls = %v, want %s", f.calls, want)
+	}
+	if fx, _ := store.EditionFixFor("A1"); fx.Status != state.FixRestored || len(fixActions(t, store, "A1")) != 0 {
+		t.Errorf("fix = %+v, want restored and its log cleared", fx)
+	}
+}
+
+// Put back that fails part way keeps the fix and its log; trying again
+// finishes it.
+func TestEditionFix_PutBackRetriesAfterAFailure(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	drainFixes(srv)
+	f.failOn = "read 901 edition 7"
+	if rec := postJSON(t, srv, "/api/edition-fixes/A1/put-back", ``); rec.Code != http.StatusBadGateway {
+		t.Fatalf("put back = %d, want 502", rec.Code)
+	}
+	if fx, _ := store.EditionFixFor("A1"); fx.Status != state.FixDone || len(fixActions(t, store, "A1")) != 1 || *f.books[1].EditionID != 10 {
+		t.Fatalf("after the failure: fix %+v, entry on %d; want still moved, logged, entry on 10", fx, *f.books[1].EditionID)
+	}
+	f.failOn = ""
+	if rec := postJSON(t, srv, "/api/edition-fixes/A1/put-back", ``); rec.Code != http.StatusNoContent {
+		t.Fatalf("retry = %d %s", rec.Code, rec.Body)
+	}
+	if *f.books[1].EditionID != 7 || f.readOn(101, 901) != 7 {
+		t.Errorf("entry %d read %d, want both on 7", *f.books[1].EditionID, f.readOn(101, 901))
+	}
+}
+
+// Review P1 #4: the app's insert log names entry 101, but the user
+// deleted it and added the book again by hand as 999. That entry is
+// theirs.
+func TestEditionFix_ReaddedEntryIsTheUsers(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	f.books[1] = hardcover.UserBook{ID: 999, BookID: 1, EditionID: i64(7)}
+	f.reads[999] = f.reads[101]
+	p := decodeJSON[editionFixPreview](t, getJSON(t, srv, "/api/edition-fixes/preview"))
+	if len(p.Books) != 0 || p.OwnHidden != 2 {
+		t.Fatalf("default preview = %+v, want the re-added entry left out with the user's own", p)
+	}
+	p = decodeJSON[editionFixPreview](t, getJSON(t, srv, "/api/edition-fixes/preview?own=1"))
+	if len(p.Books) != 2 || p.Books[0].ASIN != "A1" || p.Books[0].Created {
+		t.Fatalf("preview with own = %+v, want A1 as the user's", p)
+	}
+	// Without "include my own", even a request naming it moves nothing.
+	if got := decodeJSON[editionFixResponse](t, postJSON(t, srv, "/api/edition-fixes", `{"books":[{"asin":"A1","userBookId":999,"fromEditionId":7,"toEditionId":10}]}`)); got.Added != 0 {
+		t.Errorf("queued without includeOwn: %+v", got)
+	}
+	if got := decodeJSON[editionFixResponse](t, postJSON(t, srv, "/api/edition-fixes", `{"includeOwn":true,"books":[{"asin":"A1","userBookId":999,"fromEditionId":7,"toEditionId":10}]}`)); got.Added != 1 {
+		t.Errorf("queued with includeOwn: %+v", got)
+	}
+	if fx, _ := store.EditionFixFor("A1"); fx.Created {
+		t.Error("the fix records the re-added entry as the app's")
+	}
+}
+
+// The entry changes between the preview and the confirm: skipped.
+func TestEditionFix_EntryReplacedBetweenPreviewAndConfirm(t *testing.T) {
+	srv, _, f := newFixServer(t)
+	f.books[1] = hardcover.UserBook{ID: 999, BookID: 1, EditionID: i64(7)}
+	if got := decodeJSON[editionFixResponse](t, postJSON(t, srv, "/api/edition-fixes", `{"includeOwn":true,"books":[{"asin":"A1","userBookId":101,"fromEditionId":7,"toEditionId":10}]}`)); got.Added != 0 || got.Skipped != 1 {
+		t.Errorf("queue = %+v, want skipped", got)
+	}
+}
+
+// Review P2 #6: an entry with no edition can't be put back to "none", so
+// it is listed apart and never queued.
+func TestEditionFix_NoEditionIsListedApartAndNotMoved(t *testing.T) {
+	srv, _, f := newFixServer(t)
+	f.books[1] = hardcover.UserBook{ID: 101, BookID: 1}
+	p := decodeJSON[editionFixPreview](t, getJSON(t, srv, "/api/edition-fixes/preview"))
+	if len(p.Books) != 0 || len(p.NoEdition) != 1 || p.NoEdition[0].ASIN != "A1" {
+		t.Fatalf("preview = %+v, want A1 under noEdition only", p)
+	}
+	if got := decodeJSON[editionFixResponse](t, postJSON(t, srv, "/api/edition-fixes", `{"books":[{"asin":"A1","userBookId":101,"fromEditionId":null,"toEditionId":10}]}`)); got.Added != 0 {
+		t.Errorf("queued a book with no edition: %+v", got)
+	}
+}
+
+// Review P2 #7: one confirm moves a bounded batch.
+func TestEditionFix_BatchLimit(t *testing.T) {
+	srv, _, _ := newFixServer(t)
+	if p := decodeJSON[editionFixPreview](t, getJSON(t, srv, "/api/edition-fixes/preview")); p.BatchLimit != maxEditionFixBatch {
+		t.Errorf("batch limit = %d", p.BatchLimit)
+	}
+	var b strings.Builder
+	b.WriteString(`{"books":[`)
+	for i := 0; i <= maxEditionFixBatch; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"asin":"B%09d","userBookId":%d,"fromEditionId":1234567,"toEditionId":7654321}`, i, 1000000+i)
+	}
+	b.WriteString(`]}`)
+	if b.Len() > 256<<10 {
+		t.Fatalf("a batch over the limit is %d bytes, past the body limit: the count check isn't what's tested", b.Len())
+	}
+	if rec := postJSON(t, srv, "/api/edition-fixes", b.String()); rec.Code != http.StatusBadRequest {
+		t.Errorf("%d books = %d, want 400", maxEditionFixBatch+1, rec.Code)
+	}
+}
+
+// Review P3 #8: the earlier edition's format is kept through the move.
+func TestEditionFix_KeepsTheEarlierFormat(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	f.books[1] = hardcover.UserBook{ID: 101, BookID: 1, EditionID: i64(7), Audiobook: true} // another audiobook edition
+	p := decodeJSON[editionFixPreview](t, getJSON(t, srv, "/api/edition-fixes/preview?own=1"))
+	if p.Books[0].FromFormat != state.FormatAudiobook || p.Books[1].FromFormat != state.FormatOther {
+		t.Fatalf("preview formats = %q %q", p.Books[0].FromFormat, p.Books[1].FromFormat)
+	}
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	drainFixes(srv)
+	list := decodeJSON[editionFixesDTO](t, getJSON(t, srv, "/api/edition-fixes"))
+	if list.Items[0].FromFormat != state.FormatAudiobook {
+		t.Errorf("history format = %q, want audiobook", list.Items[0].FromFormat)
+	}
+	// A fix recorded before the format was kept reads as unknown.
+	store.QueueEditionFixes([]state.EditionFix{{ASIN: "A2", UserBookID: 102, FromEditionID: i64(8), ToEditionID: 20}})
+	list = decodeJSON[editionFixesDTO](t, getJSON(t, srv, "/api/edition-fixes"))
+	if list.Items[1].FromFormat != state.FormatUnknown {
+		t.Errorf("legacy format = %q, want unknown", list.Items[1].FromFormat)
+	}
+}
+
+// The audiobook edition linked to the book changed after it was queued:
+// the move doesn't go ahead to the old target.
+func TestEditionFix_TargetChangedAfterQueueing(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	store.SetEdition(state.EditionRecord{ASIN: "A1", BookID: 1, EditionID: i64(11), Audiobook: true, ASINLinked: true})
+	drainFixes(srv)
+	if fx, _ := store.EditionFixFor("A1"); fx.Status != state.FixSkipped || len(f.calls) != 0 {
+		t.Errorf("fix = %+v calls %v, want skipped", fx, f.calls)
+	}
+}
+
+// Remove forgets the book, which drops its fix, so the worker has nothing
+// left to run for it.
+func TestEditionFix_DroppedByForgetIsNotRun(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	store.Forget("A1")
+	drainFixes(srv)
+	if len(f.calls) != 0 {
+		t.Errorf("calls = %v, want none", f.calls)
+	}
+}
+
+// Not wanted part way through a move: it stops, keeping what moved.
+func TestEditionFix_NotWantedPartWayStops(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	startMove(t, srv, store, 901)
+	f.setEntry(1, 10)
+	store.SeeReviewBook(state.ReviewBook{ASIN: "A1"})
+	store.SetDecision([]string{"A1"}, state.DecisionNotWanted)
+	drainFixes(srv)
+	if fx, _ := store.EditionFixFor("A1"); fx.Status != state.FixPartial || len(f.calls) != 0 {
+		t.Errorf("fix = %+v calls %v, want partial with nothing more written", fx, f.calls)
+	}
+}
+
+// After a partial move the user puts the entry back on its old edition
+// themselves: Retry doesn't move it again.
+func TestEditionFix_RetryRespectsAnEntryTheUserMovedBack(t *testing.T) {
+	srv, store, f := newFixServer(t)
+	f.reads[101] = append(f.reads[101], hardcover.ReadEdition{ID: 903, EditionID: i64(7)})
+	f.failOn = "read 903 edition 10"
+	postJSON(t, srv, "/api/edition-fixes", queueA1)
+	drainFixes(srv)
+	f.setEntry(1, 7)
+	f.failOn, f.calls = "", nil
+	postJSON(t, srv, "/api/edition-fixes/A1/retry", ``)
+	drainFixes(srv)
+	if fx, _ := store.EditionFixFor("A1"); fx.Status != state.FixPartial || len(f.calls) != 0 {
+		t.Errorf("fix = %+v calls %v, want still needing attention, nothing written", fx, f.calls)
 	}
 }

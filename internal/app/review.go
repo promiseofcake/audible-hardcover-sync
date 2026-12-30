@@ -237,7 +237,11 @@ func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, er
 		case state.ActionPromoted:
 			p.Deletes = append(p.Deletes, "the reads the sync added, and moves the book back to "+statusName(plan.acts[i].PrevStatusID))
 		case state.ActionEditionFixed:
-			p.Deletes = append(p.Deletes, "the edition change Fix editions made, putting the book back on its earlier edition")
+			// A fix from an entry with no edition can't be put back, so
+			// Remove doesn't promise to.
+			if plan.acts[i].PrevEditionID != 0 {
+				p.Deletes = append(p.Deletes, "the edition change Fix editions made, putting the book back on its earlier edition")
+			}
 		case state.ActionInserted:
 			insert = &plan.acts[i]
 		}
@@ -407,9 +411,16 @@ type EditionMover interface {
 var ErrEditionChanged = errors.New("its edition changed on Hardcover since the move, so it was left alone")
 
 // UndoEditionFix moves an entry Fix editions moved back to its earlier
-// edition, with the reads it moved. An entry that is gone, or that the
-// user has put on another edition since, is left alone: the first returns
-// nil, the second ErrEditionChanged.
+// edition, with the reads it moved. The reads go back first and the entry
+// last, so the entry stays on the audiobook edition until every read is
+// back: an undo that stops part way (an error, a restart) is finished by
+// running it again, and an entry found on its earlier edition means the
+// undo got that far, or the user put it back themselves, and either way
+// the moved reads still on the audiobook edition follow it. Only reads the
+// fix moved, still on the edition it set, are touched: a read the user has
+// moved since stays where they put it. An entry that is gone is left alone
+// (nil); one the user has put on a third edition returns ErrEditionChanged
+// with nothing changed.
 func UndoEditionFix(ctx context.Context, hc EditionMover, act state.SyncAction) error {
 	if act.PrevEditionID == 0 {
 		return nil // there was no edition before
@@ -418,21 +429,20 @@ func UndoEditionFix(ctx context.Context, hc EditionMover, act state.SyncAction) 
 	if err != nil || !found {
 		return err
 	}
-	if ed == nil || *ed != act.SetEditionID {
-		if ed != nil && *ed == act.PrevEditionID {
-			return nil // already back
-		}
+	onSet := ed != nil && *ed == act.SetEditionID
+	onPrev := ed != nil && *ed == act.PrevEditionID
+	if !onSet && !onPrev {
 		return ErrEditionChanged
 	}
-	if err := hc.SetEntryEdition(ctx, act.UserBookID, act.PrevEditionID); err != nil {
-		return err
-	}
 	for _, r := range reads {
-		if slices.Contains(act.CreatedReadIDs, r.ID) && r.EditionID != nil && *r.EditionID == act.SetEditionID {
+		if slices.Contains(act.MovedReadIDs, r.ID) && r.EditionID != nil && *r.EditionID == act.SetEditionID {
 			if err := hc.SetReadEdition(ctx, r.ID, act.PrevEditionID); err != nil {
 				return err
 			}
 		}
+	}
+	if onSet {
+		return hc.SetEntryEdition(ctx, act.UserBookID, act.PrevEditionID)
 	}
 	return nil
 }

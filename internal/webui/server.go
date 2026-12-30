@@ -81,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/edition-fixes/cancel", s.handleCancelEditionFixes)
 	mux.HandleFunc("POST /api/edition-fixes/clear", s.handleClearEditionFixes)
 	mux.HandleFunc("POST /api/edition-fixes/{asin}/put-back", s.handlePutBackEdition)
+	mux.HandleFunc("POST /api/edition-fixes/{asin}/retry", s.handleRetryEditionFix)
 	mux.HandleFunc("GET /api/editions/missing", s.handleMissingEditions)
 	mux.HandleFunc("POST /api/editions/{asin}/dismiss", s.handleDismissEdition)
 	if s.svc != nil {

@@ -200,16 +200,29 @@ export function previewEditionFixes(includeOwn: boolean): Promise<EditionFixPrev
   return fetchJSON(`/api/edition-fixes/preview${includeOwn ? '?own=1' : ''}`)
 }
 
+// editionFixBody is the request that moves exactly these books.
+// includeOwn is the user's "include books that were on my shelf" choice:
+// without it the server moves none of their own entries.
+export function editionFixBody(books: EditionFix[], includeOwn: boolean): string {
+  return JSON.stringify({
+    includeOwn,
+    books: books.map((b) => ({ asin: b.asin, userBookId: b.userBookId, fromEditionId: b.fromEditionId, toEditionId: b.toEditionId })),
+  })
+}
+
 // queueEditionFixes moves exactly the books confirmed from the preview;
 // any that changed since are skipped.
-export function queueEditionFixes(books: EditionFix[]): Promise<EditionFixResult> {
+export function queueEditionFixes(books: EditionFix[], includeOwn: boolean): Promise<EditionFixResult> {
   return fetchJSON('/api/edition-fixes', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      books: books.map((b) => ({ asin: b.asin, userBookId: b.userBookId, fromEditionId: b.fromEditionId, toEditionId: b.toEditionId })),
-    }),
+    body: editionFixBody(books, includeOwn),
   })
+}
+
+// retryEditionFix moves the reads a part-done move left behind.
+export async function retryEditionFix(asin: string): Promise<void> {
+  await fetchOK(`/api/edition-fixes/${encodeURIComponent(asin)}/retry`, { method: 'POST' })
 }
 
 export function fetchEditionFixes(): Promise<EditionFixes> {
