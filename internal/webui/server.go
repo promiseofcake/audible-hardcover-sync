@@ -41,6 +41,9 @@ type Server struct {
 
 	// importJobs holds each ASIN's running or uncollected Audible import.
 	importJobs gosync.Map
+	// bookOps marks a book busy with an import, a match, a Not wanted or a
+	// dismiss, so conflicting changes to one book don't run at once.
+	bookOps gosync.Map
 }
 
 // WithVersion sets the build version reported by /api/status.
@@ -215,6 +218,12 @@ func (s *Server) handleAPIResolve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "asin and hardcoverBookId are required", http.StatusBadRequest)
 		return
 	}
+	release, busy := s.claimBook(req.ASIN, "match")
+	if busy != "" {
+		http.Error(w, busyError(busy).Error(), http.StatusConflict)
+		return
+	}
+	defer release()
 
 	// Deliberately do NOT carry forward existing Status/PercentComplete
 	// here. Status is left at its zero value ("") so that sync.Run's

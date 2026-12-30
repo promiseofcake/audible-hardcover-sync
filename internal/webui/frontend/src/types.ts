@@ -89,6 +89,8 @@ export interface AudibleImportResult {
   // edition; nothing was matched, and message says what happened.
   status: 'added' | 'pending' | 'elsewhere'
   message?: string
+  // Names a pending import; checks send it back.
+  operationId?: string
   hardcoverBookId?: number
   editionId?: number
   slug?: string

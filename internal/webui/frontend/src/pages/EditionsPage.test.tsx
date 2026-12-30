@@ -24,7 +24,7 @@ describe('EditionsPage', () => {
     expect(screen.getByRole('link', { name: 'View on Hardcover' })).toHaveAttribute('href', 'https://hardcover.app/books/dune')
     await user.click(screen.getByRole('button', { name: 'Add from Audible' }))
 
-    expect(imp).toHaveBeenCalledWith('B08GB58KD5', 10, false)
+    expect(imp).toHaveBeenCalledWith('B08GB58KD5', 10, false, undefined)
     expect(await screen.findByText('Added the audiobook of “Dune” to Hardcover.')).toBeInTheDocument()
     await waitFor(() => expect(list).toHaveBeenCalledTimes(2))
   })
@@ -40,7 +40,7 @@ describe('EditionsPage', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Add from Audible' }))
     await user.click(await screen.findByRole('button', { name: 'Check again' }))
-    expect(imp).toHaveBeenNthCalledWith(2, 'B08GB58KD5', 10, true)
+    expect(imp).toHaveBeenNthCalledWith(2, 'B08GB58KD5', 10, true, undefined)
   })
 
   it('shows why an import failed', async () => {

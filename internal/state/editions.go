@@ -317,6 +317,47 @@ func (s *Store) ImportConflictFor(asin string) (*ImportConflict, error) {
 	return &c, nil
 }
 
+// RecordImportConflict records where asin's import landed and forgets its
+// pending import, in one transaction, so a crash between the two can't
+// leave the import pending (checked forever) or the conflict lost.
+func (s *Store) RecordImportConflict(c ImportConflict) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("record import conflict %q: %w", c.ASIN, err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+		INSERT INTO import_conflicts (asin, book_id, edition_id, slug, reason, at) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(asin) DO UPDATE SET book_id = excluded.book_id, edition_id = excluded.edition_id,
+			slug = excluded.slug, reason = excluded.reason, at = excluded.at`,
+		c.ASIN, c.BookID, c.EditionID, c.Slug, c.Reason, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return fmt.Errorf("record import conflict %q: %w", c.ASIN, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM pending_imports WHERE asin = ?`, c.ASIN); err != nil {
+		return fmt.Errorf("clear pending import %q: %w", c.ASIN, err)
+	}
+	return tx.Commit()
+}
+
+// PendingImportASINs returns the ASINs with a pending import, for a list
+// that marks them, in one query.
+func (s *Store) PendingImportASINs() (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT asin FROM pending_imports`)
+	if err != nil {
+		return nil, fmt.Errorf("list pending imports: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var asin string
+		if err := rows.Scan(&asin); err != nil {
+			return nil, fmt.Errorf("list pending imports: %w", err)
+		}
+		out[asin] = true
+	}
+	return out, rows.Err()
+}
+
 // ClearImportConflict forgets asin's import conflict.
 func (s *Store) ClearImportConflict(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM import_conflicts WHERE asin = ?`, asin); err != nil {

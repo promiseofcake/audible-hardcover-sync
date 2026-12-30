@@ -15,14 +15,17 @@ import (
 )
 
 type fakeService struct {
-	syncing    bool
-	tokenErr   error
-	finishErr  error
-	resetErr   error
-	syncCalled chan struct{}
-	targets    []app.NotifyTarget
-	testErr    error
-	prefsErr   error
+	syncing bool
+	// exclusiveGate, when set, holds Exclusive until it is closed, like a
+	// running sync.
+	exclusiveGate chan struct{}
+	tokenErr      error
+	finishErr     error
+	resetErr      error
+	syncCalled    chan struct{}
+	targets       []app.NotifyTarget
+	testErr       error
+	prefsErr      error
 
 	reviewItems []app.ReviewItem
 	waiting     int
@@ -93,6 +96,9 @@ func (f *fakeService) Syncing() bool { return f.syncing }
 func (f *fakeService) Exclusive(_ context.Context, fn func() error) error {
 	if f.syncing {
 		return app.ErrSyncRunning
+	}
+	if f.exclusiveGate != nil {
+		<-f.exclusiveGate
 	}
 	return fn()
 }

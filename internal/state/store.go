@@ -88,6 +88,11 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
+	if strings.HasPrefix(path, ":memory:") {
+		// Each connection to :memory: is a separate, empty database, so an
+		// in-memory store (tests) keeps to one connection.
+		db.SetMaxOpenConns(1)
+	}
 	// The backfill must only run on the Open that creates review_books, so
 	// detect its absence before initReviewBooks creates it.
 	reviewExisted, err := tableExists(db, "review_books")

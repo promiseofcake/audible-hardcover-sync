@@ -3,6 +3,7 @@ package webui
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/app"
@@ -96,6 +97,14 @@ func (s *Server) handleReviewDecision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	for _, asin := range req.ASINs {
+		release, busy := s.claimBook(asin, "decision")
+		if busy != "" {
+			writeError(w, http.StatusConflict, busyError(busy))
+			return
+		}
+		defer release()
+	}
 	err := s.svc.SetReviewDecision(req.ASINs, d)
 	if errors.Is(err, state.ErrUnknownASIN) {
 		writeError(w, http.StatusBadRequest, err)
@@ -165,6 +174,7 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.svc.Remove(r.Context(), asin, req.Token); err != nil {
+		slog.Warn("remove from hardcover failed", "asin", asin, "reason", err.Error())
 		writeError(w, removeStatus(err), err)
 		return
 	}

@@ -2,10 +2,13 @@ package webui
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -71,17 +74,17 @@ func (s *Server) handleMissingEditions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	pending, err := s.store.PendingImportASINs()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	out := make([]missingEditionDTO, 0, len(recs))
 	for _, rec := range recs {
-		pending, err := s.store.PendingImport(rec.ASIN)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
 		out = append(out, missingEditionDTO{
 			ASIN: rec.ASIN, Title: rec.Title, Author: rec.Author, CoverURL: rec.CoverURL,
 			HardcoverBookID: rec.BookID, Slug: rec.Slug, HasAudiobook: rec.Audiobook,
-			ImportPending: pending != nil,
+			ImportPending: pending[rec.ASIN],
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -92,7 +95,14 @@ func (s *Server) handleDismissEdition(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, err)
 		return
 	}
-	if err := s.store.DismissEdition(r.PathValue("asin")); err != nil {
+	asin := r.PathValue("asin")
+	release, busy := s.claimBook(asin, "dismiss")
+	if busy != "" {
+		writeError(w, http.StatusConflict, busyError(busy))
+		return
+	}
+	defer release()
+	if err := s.store.DismissEdition(asin); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -106,9 +116,29 @@ type audibleImportRequest struct {
 	HardcoverBookID *int64 `json:"hardcoverBookId"`
 	// Check only reads where a pending import stands.
 	Check bool `json:"check"`
+	// OperationID names the import this check follows, from the "pending"
+	// answer that started it.
+	OperationID string `json:"operationId,omitempty"`
+}
+
+// matchState is a book's match when an import was asked for. The import
+// runs only if the book is still matched the same way when its turn comes.
+type matchState struct {
+	matched bool
+	bookID  int64
+}
+
+func (s *Server) currentMatch(asin string) (matchState, error) {
+	bs, err := s.store.Get(asin)
+	if err != nil || bs == nil || bs.Unmatched || bs.HardcoverBookID == nil {
+		return matchState{}, err
+	}
+	return matchState{matched: true, bookID: *bs.HardcoverBookID}, nil
 }
 
 type audibleImportResponse struct {
+	// OperationID names a pending import, for the browser's checks.
+	OperationID string `json:"operationId,omitempty"`
 	// "added", "pending", or "elsewhere" when Hardcover put the import
 	// somewhere other than an audiobook edition of the right book; then
 	// HardcoverBookID and Slug say where, when known, and Message says what
@@ -201,11 +231,41 @@ func checkSameOrigin(r *http.Request) error {
 // the request waits up to importJobWait and otherwise answers "pending",
 // and the browser checks again for the outcome.
 type importJob struct {
+	id         string
+	expect     matchState
 	done       chan struct{}
 	status     int
 	body       any
 	finishedAt time.Time
 }
+
+func newOperationID() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// claimBook marks asin as busy with what (an import, a manual match, a
+// Not wanted, a dismiss), so two of these can't run on one book at once.
+// It returns what already holds the book, "" when the claim worked.
+func (s *Server) claimBook(asin, what string) (release func(), busy string) {
+	if v, held := s.bookOps.LoadOrStore(asin, what); held {
+		return func() {}, v.(string)
+	}
+	return func() { s.bookOps.Delete(asin) }, ""
+}
+
+func busyError(what string) error {
+	if what == "import" {
+		return errors.New("this book is being added to Hardcover: try again when that finishes")
+	}
+	return errors.New("this book is being changed: try again in a moment")
+}
+
+// pendingReconcileAge is how long a pending import may report nothing
+// before a check looks for the audiobook itself and, finding none, lets
+// the user start over.
+var pendingReconcileAge = 10 * time.Minute
 
 // importJobWait is how long a request waits for its job before answering
 // "pending"; importJobLimit bounds a job; importOutcomeTTL is how long a
@@ -269,27 +329,47 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("asin is required"))
 		return
 	}
-	job := &importJob{done: make(chan struct{})}
+	expect, err := s.currentMatch(req.ASIN)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	job := &importJob{id: newOperationID(), expect: expect, done: make(chan struct{})}
 	if v, running := s.importJobs.LoadOrStore(req.ASIN, job); running {
 		prev := v.(*importJob)
 		select {
 		case <-prev.done:
-			s.importJobs.CompareAndDelete(req.ASIN, prev)
-			if time.Since(prev.finishedAt) < importOutcomeTTL {
+			// A finished outcome goes only to the operation it answers: a
+			// check that names it, or an Add on the same match.
+			mine := req.OperationID == prev.id || (req.OperationID == "" && prev.expect == expect)
+			if mine && time.Since(prev.finishedAt) < importOutcomeTTL {
+				s.importJobs.CompareAndDelete(req.ASIN, prev)
 				writeImportOutcome(w, prev)
 				return
 			}
-			// Too old to be the answer the browser is waiting for: start over.
+			if req.OperationID != "" {
+				// A check for an operation whose outcome is gone: say so
+				// rather than starting an import from a check.
+				writeError(w, http.StatusConflict, errors.New("that import's result is no longer here: press Add to check where it stands"))
+				return
+			}
+			s.importJobs.CompareAndDelete(req.ASIN, prev)
 			if v, running = s.importJobs.LoadOrStore(req.ASIN, job); running {
-				writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending"})
+				writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending", OperationID: v.(*importJob).id})
 				return
 			}
 		default:
 			// The first request's import is still running: never start a
 			// second one.
-			writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending"})
+			writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending", OperationID: prev.id})
 			return
 		}
+	}
+	release, busy := s.claimBook(req.ASIN, "import")
+	if busy != "" {
+		s.importJobs.CompareAndDelete(req.ASIN, job)
+		writeError(w, http.StatusConflict, busyError(busy))
+		return
 	}
 
 	base := s.syncCtx
@@ -300,11 +380,23 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(base, importJobLimit)
 		defer cancel()
 		defer func() {
+			logImportOutcome(req, job)
+			release()
 			job.finishedAt = time.Now()
 			close(job.done)
+			// Forget an outcome nobody collects.
+			time.AfterFunc(importOutcomeTTL, func() { s.importJobs.CompareAndDelete(req.ASIN, job) })
 		}()
 		run := func() error {
-			job.status, job.body = s.importAudible(ctx, req)
+			now, err := s.currentMatch(req.ASIN)
+			switch {
+			case err != nil:
+				job.body = fail(http.StatusInternalServerError, "%v", err)
+			case now != job.expect:
+				job.body = fail(http.StatusConflict, "this book's match changed while the import waited, so nothing was imported: check Matches and press Add again")
+			default:
+				job.status, job.body = s.importAudible(ctx, req)
+			}
 			return nil
 		}
 		if s.svc == nil {
@@ -325,9 +417,22 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 		s.importJobs.CompareAndDelete(req.ASIN, job)
 		writeImportOutcome(w, job)
 	case <-timer.C:
-		writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending"})
+		writeJSON(w, http.StatusAccepted, audibleImportResponse{Status: "pending", OperationID: job.id})
 	case <-r.Context().Done():
 		// The job carries on; the browser collects its outcome on a check.
+	}
+}
+
+// logImportOutcome logs an import that failed or landed elsewhere, which
+// the browser alone would otherwise know about.
+func logImportOutcome(req audibleImportRequest, job *importJob) {
+	switch b := job.body.(type) {
+	case *apiError:
+		slog.Warn("audible import failed", "asin", req.ASIN, "check", req.Check, "status", b.status, "reason", b.err.Error())
+	case audibleImportResponse:
+		if b.Status == "elsewhere" {
+			slog.Warn("audible import landed on another book", "asin", req.ASIN, "hardcover_book_id", b.HardcoverBookID, "slug", b.Slug)
+		}
 	}
 }
 
@@ -376,7 +481,9 @@ func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (i
 		}
 		if pending != nil && (pending.BookID == nil || *pending.BookID != *target) {
 			// Started before the book was matched again: forget it.
-			s.store.ClearPendingImport(req.ASIN)
+			if err := s.store.ClearPendingImport(req.ASIN); err != nil {
+				return 0, fail(http.StatusInternalServerError, "%v", err)
+			}
 			pending = nil
 		}
 	case req.HardcoverBookID != nil:
@@ -411,6 +518,23 @@ func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (i
 	case pending != nil:
 		// Never submit twice: a pending import is only checked.
 		res, err = imp.CheckAudibleImport(ctx, req.ASIN, target)
+		if err == nil && res.Pending && time.Since(pending.StartedAt) > pendingReconcileAge {
+			// Still nothing after a long while: the import may never have
+			// reached Hardcover. Look for the audiobook, read-only, and if
+			// it isn't there let the user start over.
+			found, ok, ferr := imp.FindAudibleEdition(ctx, req.ASIN, target)
+			switch {
+			case ferr != nil:
+				err = ferr
+			case ok:
+				res = found
+			default:
+				if err := s.store.ClearPendingImport(req.ASIN); err != nil {
+					return 0, fail(http.StatusInternalServerError, "%v", err)
+				}
+				return 0, fail(http.StatusConflict, "Hardcover has no record of that import finishing, so nothing was matched: press Add to try again")
+			}
+		}
 	case conflict != nil:
 		// An earlier import landed somewhere else. Don't import again: look,
 		// read-only, for the audiobook in case it has been fixed since.
@@ -427,14 +551,23 @@ func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (i
 			return http.StatusOK, elsewhereResponse(conflict.BookID, conflict.Slug, true)
 		}
 	default:
+		// Record the import and its anchor before writing to Hardcover:
+		// if anything after the mutation fails, or the app restarts, the
+		// next press checks where it stands instead of importing again.
+		if err := s.store.SetPendingImport(req.ASIN, target); err != nil {
+			return 0, fail(http.StatusInternalServerError, "%v", err)
+		}
 		res, err = imp.ImportAudible(ctx, req.ASIN, target)
 	}
 	var landed *hardcover.ImportConflict
 	switch {
 	case errors.Is(err, hardcover.ErrInsufficientScope):
+		// Hardcover refused the mutation: nothing was imported.
+		if err := s.store.ClearPendingImport(req.ASIN); err != nil {
+			return 0, fail(http.StatusInternalServerError, "%v", err)
+		}
 		return 0, fail(http.StatusForbidden, "%s", catalogScopeMessage)
 	case errors.As(err, &landed):
-		s.store.ClearPendingImport(req.ASIN)
 		rec := state.ImportConflict{ASIN: req.ASIN, Slug: landed.Slug, Reason: landed.Reason}
 		if landed.BookID != 0 {
 			rec.BookID = &landed.BookID
@@ -442,23 +575,26 @@ func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (i
 		if landed.EditionID != 0 {
 			rec.EditionID = &landed.EditionID
 		}
-		if err := s.store.SetImportConflict(rec); err != nil {
+		if err := s.store.RecordImportConflict(rec); err != nil {
 			return 0, fail(http.StatusInternalServerError, "%v", err)
 		}
 		return http.StatusOK, elsewhereResponse(rec.BookID, rec.Slug, false)
 	case errors.Is(err, hardcover.ErrImportConflict):
-		s.store.ClearPendingImport(req.ASIN)
-		return 0, fail(http.StatusConflict, "Hardcover added this somewhere else than expected, so nothing was matched. Check the book on hardcover.app. (%v)", err)
-	case errors.Is(err, hardcover.ErrImportFailed):
-		s.store.ClearPendingImport(req.ASIN)
-		return 0, fail(http.StatusBadGateway, "Hardcover couldn't import it from Audible. (%v)", err)
-	case err != nil:
-		return 0, fail(http.StatusBadGateway, "%v", err)
-	}
-	if res.Pending {
-		if err := s.store.SetPendingImport(req.ASIN, target); err != nil {
+		if err := s.store.ClearPendingImport(req.ASIN); err != nil {
 			return 0, fail(http.StatusInternalServerError, "%v", err)
 		}
+		return 0, fail(http.StatusConflict, "Hardcover added this somewhere else than expected, so nothing was matched. Check the book on hardcover.app. (%v)", err)
+	case errors.Is(err, hardcover.ErrImportFailed):
+		if err := s.store.ClearPendingImport(req.ASIN); err != nil {
+			return 0, fail(http.StatusInternalServerError, "%v", err)
+		}
+		return 0, fail(http.StatusBadGateway, "Hardcover couldn't import it from Audible. (%v)", err)
+	case err != nil:
+		// The import may or may not have reached Hardcover. It stays
+		// pending, so the next press only checks.
+		return 0, fail(http.StatusBadGateway, "couldn't confirm the import with Hardcover, so it may have gone through: press Check again to look, without importing again (%v)", err)
+	}
+	if res.Pending {
 		out := audibleImportResponse{Status: "pending"}
 		if target != nil {
 			out.HardcoverBookID = *target

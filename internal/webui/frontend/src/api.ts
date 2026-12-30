@@ -46,11 +46,16 @@ export async function resolveMatch(asin: string, hardcoverBookId: number): Promi
 // importFromAudible asks Hardcover to import the Audible audiobook into its
 // catalog, onto hardcoverBookId when given. check only reads where an
 // earlier import stands.
-export async function importFromAudible(asin: string, hardcoverBookId?: number, check = false): Promise<AudibleImportResult> {
+export async function importFromAudible(
+  asin: string,
+  hardcoverBookId?: number,
+  check = false,
+  operationId?: string,
+): Promise<AudibleImportResult> {
   return fetchJSON('/api/audible-import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ asin, hardcoverBookId, check }),
+    body: JSON.stringify({ asin, hardcoverBookId, check, operationId }),
   })
 }
 

@@ -33,7 +33,7 @@ describe('ResolvePanel', () => {
     render(<ResolvePanel book={book} onConfirm={() => {}} onImported={onImported} />)
 
     await user.click(await screen.findByRole('button', { name: 'Add to Hardcover from Audible' }))
-    expect(imp).toHaveBeenCalledWith('B08GB58KD5', undefined, false)
+    expect(imp).toHaveBeenCalledWith('B08GB58KD5', undefined, false, undefined)
     expect(onImported).toHaveBeenCalledWith(expect.objectContaining({ hardcoverBookId: 10 }))
   })
 })
@@ -54,7 +54,7 @@ describe('AddFromAudible check again', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Add to Hardcover from Audible' }))
     await user.click(await screen.findByRole('button', { name: 'Check again' }))
-    expect(imp).toHaveBeenNthCalledWith(2, 'B08GB58KD5', undefined, true)
+    expect(imp).toHaveBeenNthCalledWith(2, 'B08GB58KD5', undefined, true, undefined)
   })
 
   it('offers Check again for an import pending since before a reload', async () => {
@@ -143,7 +143,7 @@ describe('AddFromAudible pending', () => {
   it('checks a pending import again by itself', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const spy = vi.spyOn(api, 'importFromAudible')
-      .mockResolvedValueOnce({ status: 'pending' })
+      .mockResolvedValueOnce({ status: 'pending', operationId: 'op-1' })
       .mockResolvedValueOnce({ status: 'added', hardcoverBookId: 10, slug: 'dune', linked: true })
     const onAdded = vi.fn()
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
@@ -152,7 +152,23 @@ describe('AddFromAudible pending', () => {
     await screen.findByRole('status')
     await vi.advanceTimersByTimeAsync(5000)
     await vi.waitFor(() => expect(onAdded).toHaveBeenCalled())
-    expect(spy).toHaveBeenLastCalledWith('B08GB58KD5', undefined, true)
+    expect(spy).toHaveBeenLastCalledWith('B08GB58KD5', undefined, true, 'op-1')
     vi.useRealTimers()
+  })
+})
+
+describe('AddFromAudible terminal failures', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('brings the Add button back when a pending import fails', async () => {
+    vi.spyOn(api, 'importFromAudible').mockRejectedValue(new Error("Hardcover couldn't import it from Audible."))
+    const user = userEvent.setup()
+    render(<AddFromAudible asin="B08GB58KD5" label="Add to Hardcover from Audible" initiallyPending onAdded={() => {}} />)
+    await user.click(screen.getByRole('button', { name: 'Check again' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent("couldn't import")
+    expect(screen.getByRole('button', { name: 'Add to Hardcover from Audible' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Check again' })).not.toBeInTheDocument()
   })
 })

@@ -30,14 +30,17 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, initially
   const [elsewhere, setElsewhere] = useState<AudibleImportResult | null>(null)
 
   const [polls, setPolls] = useState(0)
+  // The pending import this page started, so checks collect its outcome.
+  const [operationId, setOperationId] = useState<string | undefined>(undefined)
 
   const run = async (check: boolean) => {
     setBusy(true)
     setError(null)
     try {
-      const result = await importFromAudible(asin, hardcoverBookId, check)
+      const result = await importFromAudible(asin, hardcoverBookId, check, check ? operationId : undefined)
       if (result.status === 'pending') {
         setPending(true)
+        if (result.operationId) setOperationId(result.operationId)
         setPolls((n) => n + 1)
       } else if (result.status === 'elsewhere') {
         setPending(false)
@@ -48,6 +51,11 @@ export default function AddFromAudible({ asin, hardcoverBookId, label, initially
         onAdded(result)
       }
     } catch (err) {
+      // A failed import or check ends the wait: the server keeps any
+      // import that may still be running, so pressing Add again only
+      // checks it and never imports twice.
+      setPending(false)
+      setOperationId(undefined)
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
