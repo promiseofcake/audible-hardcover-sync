@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	gosync "sync"
 
+	"github.com/kbuechl/audible-hardcover-sync/internal/app"
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
 	"github.com/kbuechl/audible-hardcover-sync/internal/matcher"
 	"github.com/kbuechl/audible-hardcover-sync/internal/state"
@@ -53,6 +57,9 @@ type missingEditionDTO struct {
 	// HasAudiobook is true when Hardcover has an audiobook edition that
 	// isn't linked to this ASIN, false when it has none at all.
 	HasAudiobook bool `json:"hasAudiobook"`
+	// ImportPending means an import started and Hardcover was still
+	// fetching it; the UI offers Check again.
+	ImportPending bool `json:"importPending,omitempty"`
 }
 
 func (s *Server) handleMissingEditions(w http.ResponseWriter, r *http.Request) {
@@ -63,9 +70,15 @@ func (s *Server) handleMissingEditions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]missingEditionDTO, 0, len(recs))
 	for _, rec := range recs {
+		pending, err := s.store.PendingImport(rec.ASIN)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
 		out = append(out, missingEditionDTO{
 			ASIN: rec.ASIN, Title: rec.Title, Author: rec.Author, CoverURL: rec.CoverURL,
 			HardcoverBookID: rec.BookID, Slug: rec.Slug, HasAudiobook: rec.Audiobook,
+			ImportPending: pending != nil,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -85,10 +98,10 @@ func (s *Server) handleDismissEdition(w http.ResponseWriter, r *http.Request) {
 
 type audibleImportRequest struct {
 	ASIN string `json:"asin"`
-	// HardcoverBookID adds the audiobook edition to this existing book.
-	// Without it Hardcover finds or creates the book.
+	// HardcoverBookID, when set, must be the book's current match: the
+	// server picks the book, and refuses a request that names another.
 	HardcoverBookID *int64 `json:"hardcoverBookId"`
-	// Check only reads where an earlier import stands.
+	// Check only reads where a pending import stands.
 	Check bool `json:"check"`
 }
 
@@ -103,14 +116,15 @@ type audibleImportResponse struct {
 }
 
 // existingBook looks for exactly one Hardcover book with the same title
-// (a subtitle on one side only is allowed) and author as bs, so an import without a chosen book adds the audiobook
+// (see matcher.TitlesMatch) and author as bs, so an import without a chosen book adds the audiobook
 // edition there instead of creating a duplicate book. It returns nil when
 // there is none, or more than one.
 func existingBook(ctx context.Context, imp AudibleImporter, bs state.BookState) (*int64, error) {
-	if matcher.NormalizeTitle(bs.Title) == "" {
+	author := matcher.NormalizeAuthor(bs.Author)
+	if matcher.NormalizeTitle(bs.Title) == "" || author == "" {
+		// Without an author a lone title match proves nothing.
 		return nil, nil
 	}
-	author := matcher.NormalizeAuthor(bs.Author)
 	results, err := imp.SearchBooks(ctx, strings.TrimSpace(bs.Title+" "+bs.Author), 10)
 	if err != nil {
 		return nil, err
@@ -120,7 +134,7 @@ func existingBook(ctx context.Context, imp AudibleImporter, bs state.BookState) 
 		if !matcher.TitlesMatch(bs.Title, r.Title) {
 			continue
 		}
-		if author != "" && !slices.ContainsFunc(r.AuthorNames, func(a string) bool { return matcher.NormalizeAuthor(a) == author }) {
+		if !slices.ContainsFunc(r.AuthorNames, func(a string) bool { return matcher.NormalizeAuthor(a) == author }) {
 			continue
 		}
 		if !slices.Contains(found, r.ID) {
@@ -156,22 +170,57 @@ func checkSameOrigin(r *http.Request) error {
 	return nil
 }
 
+// importsInFlight holds the ASINs whose import request is running, so
+// two requests for one book (two tabs, a retry after a lost response)
+// can't both write to Hardcover's catalog.
+var importsInFlight gosync.Map
+
+// apiError is a handler outcome with a status code and a message.
+type apiError struct {
+	status int
+	err    error
+}
+
+func (e *apiError) Error() string { return e.err.Error() }
+
+func fail(status int, format string, args ...any) *apiError {
+	return &apiError{status: status, err: fmt.Errorf(format, args...)}
+}
+
+// decodeJSONBody decodes one small JSON object from an application/json
+// request, and nothing after it.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any) *apiError {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		// A JSON content type can't be sent by a plain cross-site form or
+		// fetch without a preflight this server never answers.
+		return fail(http.StatusUnsupportedMediaType, "send the request as application/json")
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	if err := dec.Decode(v); err != nil {
+		return fail(http.StatusBadRequest, "invalid request body")
+	}
+	if dec.Decode(&struct{}{}) != io.EOF {
+		return fail(http.StatusBadRequest, "invalid request body: one JSON object only")
+	}
+	return nil
+}
+
 // handleAudibleImport imports a book from the user's Audible library into
-// Hardcover's catalog and matches the book to the result.
+// Hardcover's catalog and matches the book to the result. The Hardcover
+// book it adds the edition to always comes from the server: the book's
+// current match, or for an unmatched book the one Hardcover book with the
+// same title and author. A pending import is checked, not submitted again,
+// against the book it started with. While it runs no sync can start, so
+// neither overwrites the other.
 func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 	if err := checkSameOrigin(r); err != nil {
 		writeError(w, http.StatusForbidden, err)
 		return
 	}
-	// A JSON content type can't be sent by a plain cross-site form or
-	// fetch without a preflight this server never answers.
-	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "application/json") {
-		writeError(w, http.StatusUnsupportedMediaType, errors.New("send the request as application/json"))
-		return
-	}
 	var req audibleImportRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, errors.New("invalid request body"))
+	if e := decodeJSONBody(w, r, &req); e != nil {
+		writeError(w, e.status, e.err)
 		return
 	}
 	req.ASIN = strings.TrimSpace(req.ASIN)
@@ -179,90 +228,140 @@ func (s *Server) handleAudibleImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("asin is required"))
 		return
 	}
-	if s.svc != nil && s.svc.Syncing() {
-		writeError(w, http.StatusConflict, errors.New("a sync is running: try again when it finishes"))
+	if _, busy := importsInFlight.LoadOrStore(req.ASIN, struct{}{}); busy {
+		writeError(w, http.StatusConflict, errors.New("this book is already being added: wait a moment and check again"))
 		return
 	}
+	defer importsInFlight.Delete(req.ASIN)
+
+	var status int
+	var body any
+	run := func() error {
+		status, body = s.importAudible(r.Context(), req)
+		return nil
+	}
+	if s.svc != nil {
+		if err := s.svc.Exclusive(run); errors.Is(err, app.ErrSyncRunning) {
+			writeError(w, http.StatusConflict, errors.New("a sync is running: try again when it finishes"))
+			return
+		} else if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	} else {
+		run()
+	}
+	if e, ok := body.(*apiError); ok {
+		writeError(w, e.status, e.err)
+		return
+	}
+	writeJSON(w, status, body)
+}
+
+func (s *Server) importAudible(ctx context.Context, req audibleImportRequest) (int, any) {
 	// Only books from the user's own Audible library can be imported.
 	bs, err := s.store.Get(req.ASIN)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+		return 0, fail(http.StatusInternalServerError, "%v", err)
 	}
 	if bs == nil {
-		writeError(w, http.StatusNotFound, fmt.Errorf("%s isn't in your synced Audible library", req.ASIN))
-		return
+		return 0, fail(http.StatusNotFound, "%s isn't in your synced Audible library", req.ASIN)
 	}
+	matched := !bs.Unmatched && bs.HardcoverBookID != nil
+
+	rec, err := s.store.Edition(req.ASIN)
+	if err != nil {
+		return 0, fail(http.StatusInternalServerError, "%v", err)
+	}
+	if matched && rec != nil && rec.Imported && rec.BookID == *bs.HardcoverBookID {
+		// Imported already: say so without writing to Hardcover again.
+		res := audibleImportResponse{Status: "added", HardcoverBookID: rec.BookID, Slug: rec.Slug, Linked: rec.ASINLinked}
+		if rec.EditionID != nil {
+			res.EditionID = *rec.EditionID
+		}
+		return http.StatusOK, res
+	}
+
+	pending, err := s.store.PendingImport(req.ASIN)
+	if err != nil {
+		return 0, fail(http.StatusInternalServerError, "%v", err)
+	}
+	var target *int64
+	switch {
+	case matched:
+		target = bs.HardcoverBookID
+		if req.HardcoverBookID != nil && *req.HardcoverBookID != *target {
+			return 0, fail(http.StatusConflict, "this book is matched to another Hardcover book now: reload the page")
+		}
+		if pending != nil && (pending.BookID == nil || *pending.BookID != *target) {
+			// Started before the book was matched again: forget it.
+			s.store.ClearPendingImport(req.ASIN)
+			pending = nil
+		}
+	case req.HardcoverBookID != nil:
+		return 0, fail(http.StatusBadRequest, "pick this book's match on Matches first, or add it without choosing a book")
+	case pending != nil:
+		target = pending.BookID // the book the import started with, or none
+	case req.Check:
+		// Nothing to check: the import isn't pending.
+	default:
+		imp, err := s.importer()
+		if err != nil {
+			return 0, fail(http.StatusServiceUnavailable, "%v", err)
+		}
+		if target, err = existingBook(ctx, imp, *bs); err != nil {
+			return 0, fail(http.StatusBadGateway, "couldn't check Hardcover for this book before adding it: %v", err)
+		}
+	}
+	if req.Check && pending == nil {
+		return 0, fail(http.StatusConflict, "no import is waiting for this book: press Add again")
+	}
+
 	imp, err := s.importer()
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err)
-		return
+		return 0, fail(http.StatusServiceUnavailable, "%v", err)
 	}
-
-	// A check uses the same anchor as the import it checks.
-	if req.HardcoverBookID == nil {
-		id, err := existingBook(r.Context(), imp, *bs)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, fmt.Errorf("couldn't check Hardcover for this book before adding it: %v", err))
-			return
-		}
-		req.HardcoverBookID = id
-	}
-
 	var res hardcover.AudibleImport
-	if req.Check {
-		res, err = imp.CheckAudibleImport(r.Context(), req.ASIN, req.HardcoverBookID)
+	if pending != nil {
+		// Never submit twice: a pending import is only checked.
+		res, err = imp.CheckAudibleImport(ctx, req.ASIN, target)
 	} else {
-		res, err = imp.ImportAudible(r.Context(), req.ASIN, req.HardcoverBookID)
+		res, err = imp.ImportAudible(ctx, req.ASIN, target)
 	}
 	switch {
 	case errors.Is(err, hardcover.ErrInsufficientScope):
-		writeError(w, http.StatusForbidden, errors.New(catalogScopeMessage))
-		return
+		return 0, fail(http.StatusForbidden, "%s", catalogScopeMessage)
 	case errors.Is(err, hardcover.ErrImportConflict):
-		writeError(w, http.StatusConflict, fmt.Errorf("Hardcover added this somewhere else than expected, so nothing was matched. Check the book on hardcover.app. (%v)", err))
-		return
+		s.store.ClearPendingImport(req.ASIN)
+		return 0, fail(http.StatusConflict, "Hardcover added this somewhere else than expected, so nothing was matched. Check the book on hardcover.app. (%v)", err)
 	case errors.Is(err, hardcover.ErrImportFailed):
-		writeError(w, http.StatusBadGateway, fmt.Errorf("Hardcover couldn't import it from Audible. (%v)", err))
-		return
+		s.store.ClearPendingImport(req.ASIN)
+		return 0, fail(http.StatusBadGateway, "Hardcover couldn't import it from Audible. (%v)", err)
 	case err != nil:
-		writeError(w, http.StatusBadGateway, err)
-		return
+		return 0, fail(http.StatusBadGateway, "%v", err)
 	}
 	if res.Pending {
-		// Return the anchor so Check again checks against the same book.
-		pending := audibleImportResponse{Status: "pending"}
-		if req.HardcoverBookID != nil {
-			pending.HardcoverBookID = *req.HardcoverBookID
+		if err := s.store.SetPendingImport(req.ASIN, target); err != nil {
+			return 0, fail(http.StatusInternalServerError, "%v", err)
 		}
-		writeJSON(w, http.StatusAccepted, pending)
-		return
+		out := audibleImportResponse{Status: "pending"}
+		if target != nil {
+			out.HardcoverBookID = *target
+		}
+		return http.StatusAccepted, out
 	}
 
-	bookID := res.BookID
-	updated := *bs
-	if updated.Unmatched || updated.HardcoverBookID == nil || *updated.HardcoverBookID != bookID {
-		// A new match: clear the status so the next sync writes it, as a
-		// manual match does (see handleAPIResolve).
-		updated.Status = ""
-	}
-	updated.HardcoverBookID = &bookID
-	updated.Unmatched = false
-	updated.NotifiedUnmatched = false
-	if err := s.store.Upsert(updated); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
 	editionID := res.EditionID
-	if err := s.store.SetEdition(state.EditionRecord{
-		ASIN: req.ASIN, BookID: bookID, EditionID: &editionID, Audiobook: true, ASINLinked: res.Linked,
+	clearStatus := !matched || *bs.HardcoverBookID != res.BookID
+	err = s.store.MatchImported(req.ASIN, bs.HardcoverBookID, res.BookID, clearStatus, state.EditionRecord{
+		EditionID: &editionID, Audiobook: true, ASINLinked: res.Linked, Imported: true,
 		Slug: res.Slug, Title: bs.Title, Author: bs.Author, CoverURL: bs.CoverURL,
-		// Imported: another press couldn't do more, even when Hardcover
-		// didn't link the ASIN, so the book leaves the Editions page.
-		Dismissed: true,
-	}); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+	})
+	if errors.Is(err, state.ErrMatchChanged) {
+		return 0, fail(http.StatusConflict, "Hardcover added the audiobook, but this book's match changed meanwhile, so it wasn't saved: check Matches")
 	}
-	writeJSON(w, http.StatusOK, audibleImportResponse{Status: "added", HardcoverBookID: bookID, EditionID: editionID, Slug: res.Slug, Linked: res.Linked})
+	if err != nil {
+		return 0, fail(http.StatusInternalServerError, "%v", err)
+	}
+	return http.StatusOK, audibleImportResponse{Status: "added", HardcoverBookID: res.BookID, EditionID: editionID, Slug: res.Slug, Linked: res.Linked}
 }

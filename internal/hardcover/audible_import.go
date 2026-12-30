@@ -108,6 +108,9 @@ func (c *Client) ImportAudible(ctx context.Context, asin string, bookID *int64) 
 	if editionID != 0 && status != "fetching" {
 		return c.verifyImportedEdition(ctx, asin, status, editionID, bookID)
 	}
+	if !knownImportStatus(status) {
+		return AudibleImport{}, fmt.Errorf("%w: Hardcover answered with an unexpected import status %q", ErrImportFailed, up.Status)
+	}
 
 	// Still fetching: wait a little for it to finish.
 	deadline := time.Now().Add(importWait)
@@ -177,6 +180,14 @@ func (c *Client) CheckAudibleImport(ctx context.Context, asin string, bookID *in
 			if st.EditionID != nil && *st.EditionID > 0 {
 				return c.verifyImportedEdition(ctx, asin, status, *st.EditionID, bookID)
 			}
+			// Finished, but the status row has no edition: the Audible
+			// link can name it.
+			if len(out.Mappings) == 1 && out.Mappings[0].EditionID != nil {
+				return c.verifyImportedEdition(ctx, asin, status, *out.Mappings[0].EditionID, bookID)
+			}
+		case "", "fetching":
+		default:
+			return AudibleImport{}, fmt.Errorf("%w: Hardcover answered with an unexpected import status %q", ErrImportFailed, st.Status)
 		}
 		return AudibleImport{Status: status, Pending: true}, nil
 	}
@@ -225,6 +236,17 @@ func (c *Client) verifyImportedEdition(ctx context.Context, asin, status string,
 		}
 	}
 	return res, nil
+}
+
+// knownImportStatus reports whether status is one Hardcover's import is
+// known to answer with. The import's status values aren't documented; these
+// are the ones seen in practice (see audiobookshelf-hardcover-sync).
+func knownImportStatus(status string) bool {
+	switch status {
+	case "", "fetching", "loaded", "created", "failed", "not_found":
+		return true
+	}
+	return false
 }
 
 // validASIN reports whether asin looks like an Audible ASIN: ten ASCII

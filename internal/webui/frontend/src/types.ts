@@ -5,6 +5,8 @@ export interface UnmatchedBook {
   status: string
   percentComplete: number
   coverUrl?: string
+  // An Audible import started and Hardcover was still fetching it.
+  importPending?: boolean
 }
 
 export interface SearchResultItem {
@@ -77,6 +79,7 @@ export interface MissingEdition {
   // True when Hardcover has an audiobook edition that isn't linked to this
   // Audible book, false when it has none.
   hasAudiobook: boolean
+  importPending?: boolean
 }
 
 export interface AudibleImportResult {

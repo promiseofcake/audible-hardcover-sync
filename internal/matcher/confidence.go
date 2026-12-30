@@ -67,11 +67,45 @@ func titleSimilarity(a, b string) float64 {
 	}
 	best := strutil.Similarity(na, nb, jaroWinkler)
 	if ma, mb, ok := subtitleOnOneSide(na, nb); ok {
-		if s := strutil.Similarity(ma, mb, jaroWinkler); s > best {
+		s := strutil.Similarity(ma, mb, jaroWinkler)
+		if !genericSubtitle(oneSidedSubtitle(na, nb)) {
+			// "Dune" against "Dune: The Graphic Novel" or "Foundation:
+			// The Complete Trilogy" is often another book, so a match on
+			// the main title alone stays below Strict.
+			s *= oneSidedSubtitleWeight
+		}
+		if s > best {
 			best = s
 		}
 	}
 	return best
+}
+
+// oneSidedSubtitleWeight scales a main-title match when the other title's
+// subtitle says something: high enough to rank the book, too low to pass
+// Strict or earn the single-result bonus on its own.
+const oneSidedSubtitleWeight = 0.85
+
+// genericSubtitles say nothing about which book it is.
+var genericSubtitles = map[string]bool{
+	"a novel": true, "the novel": true, "novel": true, "a novella": true,
+	"a memoir": true, "a thriller": true, "a mystery": true, "a romance": true,
+	"a love story": true, "stories": true, "a true story": true,
+}
+
+func genericSubtitle(subtitle string) bool {
+	return genericSubtitles[strings.TrimSpace(subtitle)]
+}
+
+// oneSidedSubtitle returns the subtitle of whichever normalized title has
+// one.
+func oneSidedSubtitle(na, nb string) string {
+	for _, t := range []string{na, nb} {
+		if m := mainTitle(t); m != t {
+			return strings.TrimSpace(t[len(m)+1:])
+		}
+	}
+	return ""
 }
 
 // subtitleOnOneSide returns the titles to compare without a subtitle, and
@@ -111,15 +145,18 @@ func dropArticle(s string) string {
 	return s
 }
 
-// TitlesMatch reports whether a and b are the same title once normalized,
-// allowing a subtitle on one side only.
+// TitlesMatch reports whether a and b are the same book's title, for
+// choices stricter than a ranking, like which Hardcover book to add an
+// audiobook edition to: equal once normalized, or differing only by a
+// subtitle that says nothing, like "A Novel". "Dune" and "Dune: The
+// Graphic Novel" don't match.
 func TitlesMatch(a, b string) bool {
 	na, nb := NormalizeTitle(a), NormalizeTitle(b)
 	if na == nb {
 		return na != ""
 	}
 	ma, mb, ok := subtitleOnOneSide(na, nb)
-	return ok && ma == mb
+	return ok && ma == mb && genericSubtitle(oneSidedSubtitle(na, nb))
 }
 
 func titleAuthorScore(sourceTitle, sourceAuthor string, c CandidateInfo) (score, authorSim, titleSim float64) {

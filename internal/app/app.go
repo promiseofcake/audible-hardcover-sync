@@ -179,6 +179,17 @@ func (a *App) syncDeps() (syncpkg.Deps, error) {
 	}, nil
 }
 
+// Exclusive runs fn while no sync can start, for web UI writes that read
+// and save a book's sync state, like an Audible import. It returns
+// ErrSyncRunning instead of waiting when a sync is running.
+func (a *App) Exclusive(fn func() error) error {
+	if !a.running.TryLock() {
+		return ErrSyncRunning
+	}
+	defer a.running.Unlock()
+	return fn()
+}
+
 // ResetSync forgets every book's sync history so the next sync re-checks
 // the whole library. Settings, logins and the Hardcover library are kept.
 func (a *App) ResetSync() error {

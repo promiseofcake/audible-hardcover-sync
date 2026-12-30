@@ -76,6 +76,26 @@ type Deps struct {
 	// FinishedNotify queues a message for each book the sync marks finished
 	// on Hardcover; NotifyFinished sends it.
 	FinishedNotify bool
+
+	// Per-sync budgets for optional requests, set by Run: edition lookups
+	// for unchanged books and refreshes of old records (maxEditionLookups),
+	// and title-only searches after a title-and-author search found books
+	// but no match (maxExtraSearches).
+	lookupBudget *int
+	searchBudget *int
+}
+
+// spend takes one from budget, reporting whether any was left. A nil
+// budget is unlimited.
+func spend(budget *int) bool {
+	if budget == nil {
+		return true
+	}
+	if *budget <= 0 {
+		return false
+	}
+	*budget--
+	return true
 }
 
 // Result summarizes the outcome of a sync pass.
@@ -124,7 +144,8 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 	}
 
 	var newlyUnmatched []state.BookState
-	backfills := maxEditionBackfills
+	lookups, searches := maxEditionLookups, maxExtraSearches
+	d.lookupBudget, d.searchBudget = &lookups, &searches
 
 	for _, item := range items {
 		status, statusID, ok := desiredStatus(item)
@@ -158,7 +179,7 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 		if prior != nil && !prior.Unmatched && prior.Status == status && !progressedSince(item, status, prior) {
 			if prior.HardcoverBookID != nil {
 				markSynced(d, item, rb)
-				if err := backfillEdition(ctx, d, item, *prior.HardcoverBookID, &backfills); errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
+				if err := backfillEdition(ctx, d, item, *prior.HardcoverBookID); errors.Is(err, hardcover.ErrDailyQuotaExhausted) {
 					return result, err
 				}
 			}
@@ -342,19 +363,26 @@ func resolveBookID(ctx context.Context, d Deps, item audible.LibraryItem, prior 
 // resolveCached returns the book a previous sync or the user matched,
 // with its recorded edition. A book matched before editions were recorded,
 // or matched by hand, has its edition looked up once: by ISBN or ASIN when
-// that finds the same book, else from the book's defaults. A failed lookup
-// is only logged, and the book is used without an edition as before.
+// that finds the same book, else from the book's defaults. A record whose
+// audiobook isn't linked to the ASIN is looked up again once it is older
+// than editionRefreshAge, within the sync's lookup budget, since
+// Hardcover's catalog changes. A failed lookup is only logged, and the
+// book is used with the edition it had.
 func resolveCached(ctx context.Context, d Deps, item audible.LibraryItem, bookID int64) (hardcover.BookMatch, error) {
 	rec, err := d.Store.Edition(item.ASIN)
 	if err != nil {
 		slog.Error("read edition record", "asin", item.ASIN, "error", err)
 		return hardcover.BookMatch{BookID: bookID}, nil
 	}
+	known := hardcover.BookMatch{BookID: bookID}
 	if rec != nil && rec.BookID == bookID {
-		return hardcover.BookMatch{
+		known = hardcover.BookMatch{
 			BookID: bookID, EditionID: rec.EditionID, Audiobook: rec.Audiobook,
 			ASINLinked: rec.ASINLinked, Slug: rec.Slug,
-		}, nil
+		}
+		if !needsRefresh(rec) || !spend(d.lookupBudget) {
+			return known, nil
+		}
 	}
 
 	match, found, err := lookupIdentifiers(ctx, d, item)
@@ -367,34 +395,53 @@ func resolveCached(ctx context.Context, d Deps, item audible.LibraryItem, bookID
 			return hardcover.BookMatch{}, err
 		}
 		slog.Error("look up edition of matched book", "asin", item.ASIN, "book_id", bookID, "error", err)
-		return hardcover.BookMatch{BookID: bookID}, nil
+		return known, nil
 	}
 	recordEdition(d, item, match)
 	return match, nil
 }
 
-// maxEditionBackfills caps how many unchanged books a sync looks up the
-// edition for, so a large library synced before editions were recorded
+// editionRefreshAge is how old a record of an audiobook that isn't linked
+// to the ASIN gets before the sync looks again.
+const editionRefreshAge = 7 * 24 * time.Hour
+
+func needsRefresh(rec *state.EditionRecord) bool {
+	return !rec.ASINLinked && time.Since(rec.UpdatedAt) > editionRefreshAge
+}
+
+// maxEditionLookups caps how many optional edition lookups a sync makes:
+// for unchanged books that have no record yet, and to refresh old
+// unlinked records. A large library synced before editions were recorded
 // fills in over a few syncs instead of spending its request quota at once.
-const maxEditionBackfills = 25
+const maxEditionLookups = 25
+
+// maxExtraSearches caps how many title-only searches a sync makes after
+// a title-and-author search found books but no match.
+const maxExtraSearches = 25
 
 // backfillEdition records the edition of an unchanged, already matched
-// book that has no edition record yet, so the Editions page can list it.
-// It uses one of *budget's lookups. Errors other than the quota running
-// out are logged by resolveCached and dropped.
-func backfillEdition(ctx context.Context, d Deps, item audible.LibraryItem, bookID int64, budget *int) error {
-	if *budget <= 0 {
+// book that has no record yet, or refreshes an old unlinked one, within
+// the sync's lookup budget, so the Editions page lists it. Errors other
+// than the quota running out are logged by resolveCached and dropped.
+func backfillEdition(ctx context.Context, d Deps, item audible.LibraryItem, bookID int64) error {
+	rec, err := d.Store.Edition(item.ASIN)
+	if err != nil {
 		return nil
 	}
-	if rec, err := d.Store.Edition(item.ASIN); err != nil || (rec != nil && rec.BookID == bookID) {
-		return nil
+	if rec == nil || rec.BookID != bookID {
+		if !spend(d.lookupBudget) {
+			return nil
+		}
+		// Without a current record resolveCached always looks up.
 	}
-	*budget--
-	_, err := resolveCached(ctx, d, item, bookID)
+	_, err = resolveCached(ctx, d, item, bookID)
 	return err
 }
 
 func recordEdition(d Deps, item audible.LibraryItem, m hardcover.BookMatch) {
+	if m.EditionUnknown {
+		return // the lookup failed: a later sync looks again
+	}
 	err := d.Store.SetEdition(state.EditionRecord{
 		ASIN: item.ASIN, BookID: m.BookID, EditionID: m.EditionID,
 		Audiobook: m.Audiobook, ASINLinked: m.ASINLinked, Slug: m.Slug,
@@ -435,9 +482,8 @@ func resolveNew(ctx context.Context, d Deps, item audible.LibraryItem) (hardcove
 
 // fuzzyQueries are the searches resolveByFuzzyMatch tries in order: title
 // and author first, since Hardcover's search weighs author names, so a
-// common title by the right author ranks above namesakes; then, only when
-// that finds nothing, the title alone, for books whose author Hardcover
-// spells differently.
+// common title by the right author ranks above namesakes; then the title
+// alone, for books whose author Hardcover spells differently.
 func fuzzyQueries(item audible.LibraryItem) []string {
 	title := strings.TrimSpace(item.Title)
 	author := strings.TrimSpace(item.Author)
@@ -455,7 +501,11 @@ func fuzzyQueries(item audible.LibraryItem) []string {
 // its defaults, audiobook first. It isn't ASIN-linked: the ASIN lookup
 // already failed.
 func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) (hardcover.BookMatch, error) {
-	for _, q := range fuzzyQueries(item) {
+	searchedBooks := false
+	for i, q := range fuzzyQueries(item) {
+		if i > 0 && searchedBooks && !spend(d.searchBudget) {
+			return hardcover.BookMatch{}, nil
+		}
 		results, err := d.Hardcover.SearchBooks(ctx, q, 10)
 		if err != nil {
 			return hardcover.BookMatch{}, err
@@ -463,6 +513,7 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 		if len(results) == 0 {
 			continue // nothing for title and author: try the title alone
 		}
+		searchedBooks = true
 
 		candidates := make([]matcher.CandidateInfo, len(results))
 		for i, r := range results {
@@ -475,9 +526,10 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 
 		idx, score, ok := matcher.BestMatch(item.Title, item.Author, candidates)
 		if !ok || score < d.MatchConfidence {
-			// Unmatched books are searched again every sync, so a search
-			// that found books but no match doesn't spend a second one.
-			return hardcover.BookMatch{}, nil
+			// The title alone may still find it (an author spelled
+			// another way). Unmatched books are searched again every
+			// sync, so that second search comes out of a budget.
+			continue
 		}
 
 		bookID := results[idx].ID
@@ -487,7 +539,7 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 				return hardcover.BookMatch{}, err
 			}
 			slog.Error("find default edition", "asin", item.ASIN, "book_id", bookID, "error", err)
-			match = hardcover.BookMatch{}
+			match = hardcover.BookMatch{EditionUnknown: true}
 		}
 		match.BookID = bookID
 		match.ASINLinked = false

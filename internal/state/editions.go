@@ -2,6 +2,7 @@ package state
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -25,8 +26,12 @@ type EditionRecord struct {
 	Title      string
 	Author     string
 	CoverURL   string
-	// Dismissed hides the book from the Editions page.
+	// Dismissed means the user hid the book from the Editions page.
 	Dismissed bool
+	// Imported means Hardcover's Audible import already ran for the book
+	// and succeeded, linked or not; the Editions page doesn't offer it
+	// again.
+	Imported  bool
 	UpdatedAt time.Time
 }
 
@@ -44,36 +49,52 @@ CREATE TABLE IF NOT EXISTS book_editions (
     author TEXT NOT NULL DEFAULT '',
     cover_url TEXT NOT NULL DEFAULT '',
     dismissed INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    imported INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS pending_imports (
+    asin TEXT PRIMARY KEY,
+    book_id INTEGER,
+    started_at TEXT NOT NULL
 );`
 
-const editionColumns = `asin, book_id, edition_id, audiobook, asin_linked, slug, title, author, cover_url, dismissed, updated_at`
+const editionColumns = `asin, book_id, edition_id, audiobook, asin_linked, slug, title, author, cover_url, dismissed, updated_at, imported`
 
 func scanEdition(scan func(dest ...any) error) (EditionRecord, error) {
 	var r EditionRecord
 	var editionID sql.NullInt64
-	var audiobook, linked, dismissed int
+	var audiobook, linked, dismissed, imported int
 	var updatedAt string
-	if err := scan(&r.ASIN, &r.BookID, &editionID, &audiobook, &linked, &r.Slug, &r.Title, &r.Author, &r.CoverURL, &dismissed, &updatedAt); err != nil {
+	if err := scan(&r.ASIN, &r.BookID, &editionID, &audiobook, &linked, &r.Slug, &r.Title, &r.Author, &r.CoverURL, &dismissed, &updatedAt, &imported); err != nil {
 		return r, err
 	}
 	if editionID.Valid {
 		r.EditionID = &editionID.Int64
 	}
-	r.Audiobook, r.ASINLinked, r.Dismissed = audiobook != 0, linked != 0, dismissed != 0
+	r.Audiobook, r.ASINLinked, r.Dismissed, r.Imported = audiobook != 0, linked != 0, dismissed != 0, imported != 0
 	r.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
 	return r, nil
 }
 
-// SetEdition saves r. r.Dismissed true dismisses the book; otherwise a book
-// matched to the same Hardcover book keeps its Dismissed choice, and a new
-// book clears it.
+// execer is a *sql.DB or a *sql.Tx.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// SetEdition saves r. Dismissed and Imported true set those marks;
+// otherwise a book matched to the same Hardcover book keeps them, and a
+// new book clears them.
 func (s *Store) SetEdition(r EditionRecord) error {
-	_, err := s.db.Exec(`
+	return setEdition(s.db, r)
+}
+
+func setEdition(db execer, r EditionRecord) error {
+	_, err := db.Exec(`
 		INSERT INTO book_editions (`+editionColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(asin) DO UPDATE SET
 			dismissed = CASE WHEN excluded.dismissed = 1 THEN 1 WHEN book_editions.book_id = excluded.book_id THEN book_editions.dismissed ELSE 0 END,
+			imported = CASE WHEN excluded.imported = 1 THEN 1 WHEN book_editions.book_id = excluded.book_id THEN book_editions.imported ELSE 0 END,
 			book_id = excluded.book_id,
 			edition_id = excluded.edition_id,
 			audiobook = excluded.audiobook,
@@ -84,9 +105,96 @@ func (s *Store) SetEdition(r EditionRecord) error {
 			cover_url = CASE WHEN excluded.cover_url = '' THEN book_editions.cover_url ELSE excluded.cover_url END,
 			updated_at = excluded.updated_at`,
 		r.ASIN, r.BookID, r.EditionID, boolToInt(r.Audiobook), boolToInt(r.ASINLinked), r.Slug,
-		r.Title, r.Author, r.CoverURL, boolToInt(r.Dismissed), time.Now().Format(time.RFC3339))
+		r.Title, r.Author, r.CoverURL, boolToInt(r.Dismissed), time.Now().UTC().Format(time.RFC3339), boolToInt(r.Imported))
 	if err != nil {
 		return fmt.Errorf("set edition %q: %w", r.ASIN, err)
+	}
+	return nil
+}
+
+// ErrMatchChanged means a book's match changed while an import ran, so the
+// import's result wasn't saved over it.
+var ErrMatchChanged = errors.New("the book's match changed meanwhile")
+
+// MatchImported saves the outcome of a successful Audible import in one
+// transaction: asin is matched to bookID and rec is saved, and its pending
+// import is cleared. Only the match columns of sync_state change, so
+// progress and status a sync wrote meanwhile are kept; clearStatus clears
+// the status so the next sync writes a new match, as a manual match does.
+// It returns ErrMatchChanged, and saves nothing, when the book is no longer
+// matched to expectBookID (nil: unmatched) as it was when the import began.
+func (s *Store) MatchImported(asin string, expectBookID *int64, bookID int64, clearStatus bool, rec EditionRecord) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin import save: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`
+		UPDATE sync_state SET
+			hardcover_book_id = ?, unmatched = 0, notified_unmatched = 0,
+			status = CASE WHEN ? THEN '' ELSE status END,
+			updated_at = ?
+		WHERE asin = ? AND hardcover_book_id IS ?`,
+		bookID, boolToInt(clearStatus), time.Now().UTC().Format(time.RFC3339), asin, expectBookID)
+	if err != nil {
+		return fmt.Errorf("save import match %q: %w", asin, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return ErrMatchChanged
+	}
+	rec.ASIN, rec.BookID = asin, bookID
+	if err := setEdition(tx, rec); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM pending_imports WHERE asin = ?`, asin); err != nil {
+		return fmt.Errorf("clear pending import %q: %w", asin, err)
+	}
+	return tx.Commit()
+}
+
+// PendingImport is an Audible import Hardcover was still fetching, and the
+// book it was anchored to (nil: none), so a later check uses the same one.
+type PendingImport struct {
+	ASIN      string
+	BookID    *int64
+	StartedAt time.Time
+}
+
+// SetPendingImport records that asin's import is still pending.
+func (s *Store) SetPendingImport(asin string, bookID *int64) error {
+	_, err := s.db.Exec(`
+		INSERT INTO pending_imports (asin, book_id, started_at) VALUES (?, ?, ?)
+		ON CONFLICT(asin) DO UPDATE SET book_id = excluded.book_id`,
+		asin, bookID, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("set pending import %q: %w", asin, err)
+	}
+	return nil
+}
+
+// PendingImport returns asin's pending import, nil when there is none.
+func (s *Store) PendingImport(asin string) (*PendingImport, error) {
+	var p PendingImport
+	var bookID sql.NullInt64
+	var started string
+	err := s.db.QueryRow(`SELECT asin, book_id, started_at FROM pending_imports WHERE asin = ?`, asin).Scan(&p.ASIN, &bookID, &started)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get pending import %q: %w", asin, err)
+	}
+	if bookID.Valid {
+		p.BookID = &bookID.Int64
+	}
+	p.StartedAt, _ = time.Parse(time.RFC3339, started)
+	return &p, nil
+}
+
+// ClearPendingImport forgets asin's pending import.
+func (s *Store) ClearPendingImport(asin string) error {
+	if _, err := s.db.Exec(`DELETE FROM pending_imports WHERE asin = ?`, asin); err != nil {
+		return fmt.Errorf("clear pending import %q: %w", asin, err)
 	}
 	return nil
 }
@@ -104,13 +212,14 @@ func (s *Store) Edition(asin string) (*EditionRecord, error) {
 }
 
 // ListMissingAudio lists matched books whose Hardcover audiobook edition
-// isn't linked to their Audible ASIN, and that the user hasn't dismissed.
+// isn't linked to their Audible ASIN, that weren't imported already and
+// that the user hasn't dismissed.
 // Only books still matched to the recorded Hardcover book are listed.
 func (s *Store) ListMissingAudio() ([]EditionRecord, error) {
 	rows, err := s.db.Query(`
 		SELECT ` + prefixed("e.", editionColumns) + `
 		FROM book_editions e JOIN sync_state s ON s.asin = e.asin
-		WHERE e.asin_linked = 0 AND e.dismissed = 0
+		WHERE e.asin_linked = 0 AND e.dismissed = 0 AND e.imported = 0
 		  AND s.unmatched = 0 AND s.hardcover_book_id = e.book_id
 		ORDER BY e.title`)
 	if err != nil {
@@ -142,7 +251,7 @@ func (s *Store) ForgetEdition(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM book_editions WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("forget edition %q: %w", asin, err)
 	}
-	return nil
+	return s.ClearPendingImport(asin)
 }
 
 func prefixed(prefix, columns string) string {

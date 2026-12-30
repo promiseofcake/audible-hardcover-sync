@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -272,6 +274,10 @@ type BookMatch struct {
 	ASINLinked bool
 	// Slug is the book's page name on hardcover.app, "" when unknown.
 	Slug string
+	// EditionUnknown means looking up the edition failed, so EditionID and
+	// Audiobook say nothing; the match isn't recorded, and a later sync
+	// looks again.
+	EditionUnknown bool
 }
 
 // AudiblePlatformID is the Hardcover platform id for Audible, used by
@@ -307,6 +313,12 @@ func (e matchedEditionJSON) audiobook() bool {
 	return e.ReadingFormatID != nil && *e.ReadingFormatID == readingFormatAudio
 }
 
+type mappingJSON struct {
+	BookID  int64                `json:"book_id"`
+	Book    *defaultEditionsJSON `json:"book"`
+	Edition *matchedEditionJSON  `json:"edition"`
+}
+
 const matchedEditionFields = `id book_id asin reading_format_id
 	book { ` + defaultEditionsFields + ` }`
 
@@ -336,11 +348,7 @@ func (d defaultEditionsJSON) match(bookID int64) BookMatch {
 func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMatch, bool, error) {
 	var out struct {
 		Editions []matchedEditionJSON `json:"editions"`
-		Mappings []struct {
-			BookID  int64                `json:"book_id"`
-			Book    *defaultEditionsJSON `json:"book"`
-			Edition *matchedEditionJSON  `json:"edition"`
-		} `json:"book_mappings"`
+		Mappings []mappingJSON        `json:"book_mappings"`
 	}
 	// Only filter on the identifiers we have: most Audible items carry an
 	// ASIN but no ISBN, and an empty-string filter must never match.
@@ -359,7 +367,7 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 		vars["asinIDs"] = []string{AudibleExternalID(asin), asin}
 		vars["platform"] = AudiblePlatformID
 		mappings = `
-		book_mappings(where: {platform_id: {_eq: $platform}, external_id: {_in: $asinIDs}}, limit: 5) {
+		book_mappings(where: {platform_id: {_eq: $platform}, external_id: {_in: $asinIDs}}, limit: 10) {
 			book_id
 			book { ` + defaultEditionsFields + ` }
 			edition { ` + matchedEditionFields + ` }
@@ -369,50 +377,95 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 		return BookMatch{}, false, nil
 	}
 	query := `query FindByISBNOrASIN(` + strings.Join(params, ", ") + `) {
-		editions(where: {_or: [` + strings.Join(filters, ", ") + `]}, limit: 5) { ` + matchedEditionFields + ` }` + mappings + `
+		editions(where: {_or: [` + strings.Join(filters, ", ") + `]}, limit: 10) { ` + matchedEditionFields + ` }` + mappings + `
 	}`
 	if err := c.do(ctx, query, vars, &out); err != nil {
 		return BookMatch{}, false, err
 	}
 
-	// Candidates in order of trust: Audible links, then edition fields.
-	// linked marks editions that carry the ASIN rather than the ISBN.
-	var candidates []matchedEditionJSON
-	linked := map[int64]bool{}
-	for _, m := range out.Mappings {
-		if m.Edition != nil {
-			candidates = append(candidates, *m.Edition)
-			linked[m.Edition.ID] = true
-		} else if m.BookID != 0 {
-			// A link to the book alone: use the book's defaults.
-			candidates = append(candidates, matchedEditionJSON{BookID: m.BookID, Book: m.Book})
+	best, ok := bestIdentifierMatch(out.Mappings, out.Editions, asin)
+	return best, ok, nil
+}
+
+// identifierRank orders exact-identifier candidates, strongest first.
+type identifierRank int
+
+const (
+	rankAudibleLinkedAudiobook identifierRank = iota + 1 // Audible link to an audiobook edition
+	rankASINAudiobook                                    // audiobook edition whose asin is the ASIN
+	rankAudibleLinkedBook                                // Audible link to the book, or to another format
+	rankISBNAudiobook                                    // audiobook edition with the ISBN
+	rankOther                                            // any other edition with the ISBN or ASIN
+)
+
+type identifierCandidate struct {
+	rank    identifierRank
+	bookID  int64
+	edition *matchedEditionJSON // the audiobook edition to use, for the audiobook ranks
+	book    *defaultEditionsJSON
+}
+
+func (c identifierCandidate) match() BookMatch {
+	if c.edition != nil {
+		id := c.edition.ID
+		m := BookMatch{BookID: c.bookID, EditionID: &id, Audiobook: true,
+			ASINLinked: c.rank == rankAudibleLinkedAudiobook || c.rank == rankASINAudiobook}
+		if c.edition.Book != nil {
+			m.Slug = c.edition.Book.Slug
+		}
+		return m
+	}
+	var d defaultEditionsJSON
+	if c.book != nil {
+		d = *c.book
+	}
+	return d.match(c.bookID)
+}
+
+// bestIdentifierMatch picks the strongest candidate (see identifierRank),
+// whatever order Hardcover returned them in. When the strongest candidates
+// point at different books, the identifiers disagree, so nothing is
+// matched exactly and the book goes to the fuzzy and manual paths.
+func bestIdentifierMatch(mappings []mappingJSON, editions []matchedEditionJSON, asin string) (BookMatch, bool) {
+	var cands []identifierCandidate
+	for _, m := range mappings {
+		switch {
+		case m.Edition != nil && m.Edition.audiobook():
+			cands = append(cands, identifierCandidate{rank: rankAudibleLinkedAudiobook, bookID: m.Edition.BookID, edition: m.Edition})
+		case m.Edition != nil:
+			cands = append(cands, identifierCandidate{rank: rankAudibleLinkedBook, bookID: m.Edition.BookID, book: m.Edition.Book})
+		case m.BookID != 0:
+			cands = append(cands, identifierCandidate{rank: rankAudibleLinkedBook, bookID: m.BookID, book: m.Book})
 		}
 	}
-	for _, e := range out.Editions {
-		if asin != "" && e.ASIN != nil && strings.EqualFold(*e.ASIN, asin) {
-			linked[e.ID] = true
-		}
-		candidates = append(candidates, e)
-	}
-	if len(candidates) == 0 {
-		return BookMatch{}, false, nil
-	}
-	for _, e := range candidates {
-		if e.audiobook() {
-			id := e.ID
-			m := BookMatch{BookID: e.BookID, EditionID: &id, Audiobook: true, ASINLinked: linked[e.ID]}
-			if e.Book != nil {
-				m.Slug = e.Book.Slug
-			}
-			return m, true, nil
+	for i := range editions {
+		e := &editions[i]
+		asinMatch := asin != "" && e.ASIN != nil && strings.EqualFold(*e.ASIN, asin)
+		switch {
+		case e.audiobook() && asinMatch:
+			cands = append(cands, identifierCandidate{rank: rankASINAudiobook, bookID: e.BookID, edition: e})
+		case e.audiobook():
+			cands = append(cands, identifierCandidate{rank: rankISBNAudiobook, bookID: e.BookID, edition: e})
+		default:
+			cands = append(cands, identifierCandidate{rank: rankOther, bookID: e.BookID, book: e.Book})
 		}
 	}
-	first := candidates[0]
-	var defaults defaultEditionsJSON
-	if first.Book != nil {
-		defaults = *first.Book
+	if len(cands) == 0 {
+		return BookMatch{}, false
 	}
-	return defaults.match(first.BookID), true, nil
+	slices.SortStableFunc(cands, func(a, b identifierCandidate) int { return int(a.rank) - int(b.rank) })
+	top := cands[0]
+	for _, c := range cands[1:] {
+		if c.rank != top.rank {
+			break
+		}
+		if c.bookID != top.bookID {
+			slog.Warn("hardcover identifiers point at different books; not matching exactly",
+				"asin", asin, "book_id", top.bookID, "other_book_id", c.bookID)
+			return BookMatch{}, false
+		}
+	}
+	return top.match(), true
 }
 
 // FindDefaultEdition finds the best edition for a given book_id, using

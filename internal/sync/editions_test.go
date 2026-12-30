@@ -2,9 +2,11 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/audible"
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
@@ -107,13 +109,59 @@ func TestRun_CachedMatchLooksUpEditionOnce(t *testing.T) {
 	}
 }
 
-func TestRun_NoSecondSearchWhenTheFirstFoundBooks(t *testing.T) {
+func TestRun_TitleOnlySearchAfterLowConfidenceResults(t *testing.T) {
 	fh := newFakeHardcover()
 	fh.searchResults["Dune Frank Herbert"] = []hardcover.SearchResult{{ID: 10, Title: "Dune Messiah", AuthorNames: []string{"Frank Herbert"}}}
 	fh.searchResults["Dune"] = []hardcover.SearchResult{{ID: 11, Title: "Dune", AuthorNames: []string{"Frank Herbert"}}}
 	res := runEditions(t, fh, newTestStore(t), audible.LibraryItem{ASIN: "B1", Title: "Dune", Author: "Frank Herbert", PercentComplete: 40})
-	if res.Unmatched != 1 || !slices.Equal(fh.searched, []string{"Dune Frank Herbert"}) {
-		t.Errorf("unmatched = %d, searched = %q; want one search and unmatched", res.Unmatched, fh.searched)
+	if res.Synced != 1 || !slices.Equal(fh.searched, []string{"Dune Frank Herbert", "Dune"}) {
+		t.Errorf("synced = %d, searched = %q; want a title-only search that matches", res.Synced, fh.searched)
+	}
+	if _, ok := fh.inserted[11]; !ok {
+		t.Errorf("inserted = %v, want book 11", fh.inserted)
+	}
+}
+
+func TestRun_FailedEditionLookupIsRetried(t *testing.T) {
+	fh := newFakeHardcover()
+	fh.searchResults["Dune Frank Herbert"] = []hardcover.SearchResult{{ID: 10, Title: "Dune", AuthorNames: []string{"Frank Herbert"}}}
+	fh.audioEditionByBook[10] = 101
+	fh.defaultEditionErr = errors.New("hardcover blipped")
+	store := newTestStore(t)
+	item := audible.LibraryItem{ASIN: "B1", Title: "Dune", Author: "Frank Herbert", PercentComplete: 40}
+
+	runEditions(t, fh, store, item)
+	if rec, _ := store.Edition("B1"); rec != nil {
+		t.Fatalf("edition record = %+v, want none after a failed lookup", rec)
+	}
+	if missing, _ := store.ListMissingAudio(); len(missing) != 0 {
+		t.Fatalf("missing = %+v, want none while the edition is unknown", missing)
+	}
+
+	fh.defaultEditionErr = nil
+	item.PercentComplete = 50
+	runEditions(t, fh, store, item)
+	rec, _ := store.Edition("B1")
+	if rec == nil || rec.EditionID == nil || *rec.EditionID != 101 || !rec.Audiobook {
+		t.Errorf("edition record = %+v, want audiobook 101 once the lookup works", rec)
+	}
+}
+
+func TestRun_OldUnlinkedRecordIsRefreshed(t *testing.T) {
+	fh := newFakeHardcover()
+	fh.byASIN = map[string]int64{"B1": 30} // Hardcover has linked the ASIN since
+	store := newTestStore(t)
+	id := int64(30)
+	store.Upsert(state.BookState{ASIN: "B1", Status: state.StatusFinished, PercentComplete: 100, HardcoverBookID: &id})
+	store.SetEdition(state.EditionRecord{ASIN: "B1", BookID: 30, Title: "Old"})
+	store.AgeEditionForTest("B1", 8*24*time.Hour)
+
+	runEditions(t, fh, store, audible.LibraryItem{ASIN: "B1", Title: "Old", IsFinished: true, PercentComplete: 100})
+	if rec, _ := store.Edition("B1"); rec == nil || !rec.ASINLinked {
+		t.Errorf("edition record = %+v, want linked after the refresh", rec)
+	}
+	if missing, _ := store.ListMissingAudio(); len(missing) != 0 {
+		t.Errorf("missing = %+v, want the book gone from Editions", missing)
 	}
 }
 
@@ -121,7 +169,7 @@ func TestRun_BackfillsEditionsOfUnchangedBooks(t *testing.T) {
 	fh := newFakeHardcover()
 	store := newTestStore(t)
 	var items []audible.LibraryItem
-	for i := range maxEditionBackfills + 5 {
+	for i := range maxEditionLookups + 5 {
 		id := int64(100 + i)
 		asin := fmt.Sprintf("B%09d", i)
 		if err := store.Upsert(state.BookState{ASIN: asin, Status: state.StatusFinished, PercentComplete: 100, HardcoverBookID: &id}); err != nil {
@@ -140,8 +188,8 @@ func TestRun_BackfillsEditionsOfUnchangedBooks(t *testing.T) {
 			recorded++
 		}
 	}
-	if recorded != maxEditionBackfills {
-		t.Errorf("recorded = %d, want the first %d", recorded, maxEditionBackfills)
+	if recorded != maxEditionLookups {
+		t.Errorf("recorded = %d, want the first %d", recorded, maxEditionLookups)
 	}
 	runEditions(t, fh, store, items...)
 	recorded = 0

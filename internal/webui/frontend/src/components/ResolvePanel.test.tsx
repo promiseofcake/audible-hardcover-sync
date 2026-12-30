@@ -42,7 +42,7 @@ describe('AddFromAudible check again', () => {
     vi.restoreAllMocks()
   })
 
-  it('checks against the book the server anchored to', async () => {
+  it('checks the pending import without importing again', async () => {
     vi.spyOn(api, 'searchHardcover').mockResolvedValue([])
     const imp = vi
       .spyOn(api, 'importFromAudible')
@@ -53,6 +53,13 @@ describe('AddFromAudible check again', () => {
 
     await user.click(screen.getByRole('button', { name: 'Add to Hardcover from Audible' }))
     await user.click(await screen.findByRole('button', { name: 'Check again' }))
-    expect(imp).toHaveBeenNthCalledWith(2, 'B08GB58KD5', 10, true)
+    expect(imp).toHaveBeenNthCalledWith(2, 'B08GB58KD5', undefined, true)
+  })
+
+  it('offers Check again for an import pending since before a reload', async () => {
+    vi.spyOn(api, 'searchHardcover').mockResolvedValue([])
+    render(<ResolvePanel book={{ ...book, importPending: true }} onConfirm={() => {}} onImported={() => {}} />)
+    expect(screen.getByRole('button', { name: 'Check again' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Add to Hardcover from Audible' })).not.toBeInTheDocument()
   })
 })

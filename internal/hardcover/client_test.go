@@ -995,3 +995,60 @@ func TestClient_FindBookByISBN_BookLevelAudibleLink(t *testing.T) {
 		t.Errorf("FindBookByISBN() = %+v, want book 10 with its ebook default, not linked", m)
 	}
 }
+
+func TestClient_FindBookByISBN_ASINEditionBeatsISBNEditionInEitherOrder(t *testing.T) {
+	isbnAudio := map[string]any{"id": 1, "book_id": 10, "asin": nil, "reading_format_id": 2}
+	asinAudio := map[string]any{"id": 2, "book_id": 10, "asin": "B08GB58KD5", "reading_format_id": 2}
+	for name, eds := range map[string][]map[string]any{
+		"isbn first": {isbnAudio, asinAudio},
+		"asin first": {asinAudio, isbnAudio},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, c := newTestServer(t, func(string, map[string]any) (any, error) {
+				return map[string]any{"editions": eds, "book_mappings": []any{}}, nil
+			})
+			m, _, err := c.FindBookByISBN(context.Background(), "9780593135204", "B08GB58KD5")
+			if err != nil || m.EditionID == nil || *m.EditionID != 2 || !m.ASINLinked {
+				t.Errorf("FindBookByISBN() = %+v, %v; want the ASIN edition 2, linked", m, err)
+			}
+		})
+	}
+}
+
+func TestClient_FindBookByISBN_AudibleLinkBeatsEditionASIN(t *testing.T) {
+	_, c := newTestServer(t, func(string, map[string]any) (any, error) {
+		return map[string]any{
+			"editions":      []map[string]any{{"id": 2, "book_id": 10, "asin": "B08GB58KD5", "reading_format_id": 2}},
+			"book_mappings": []map[string]any{{"book_id": 10, "edition": map[string]any{"id": 3, "book_id": 10, "reading_format_id": 2}}},
+		}, nil
+	})
+	m, _, _ := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
+	if m.EditionID == nil || *m.EditionID != 3 {
+		t.Errorf("FindBookByISBN() edition = %v, want 3 from the Audible link", m.EditionID)
+	}
+}
+
+func TestClient_FindBookByISBN_ISBNAudiobookBeatsBookDefaults(t *testing.T) {
+	_, c := newTestServer(t, func(string, map[string]any) (any, error) {
+		return map[string]any{"editions": []map[string]any{
+			{"id": 1, "book_id": 10, "reading_format_id": 1, "book": map[string]any{"default_physical_edition_id": 1}},
+			{"id": 4, "book_id": 10, "reading_format_id": 2},
+		}}, nil
+	})
+	m, _, _ := c.FindBookByISBN(context.Background(), "9780593135204", "")
+	if m.EditionID == nil || *m.EditionID != 4 || m.ASINLinked {
+		t.Errorf("FindBookByISBN() = %+v, want ISBN audiobook 4, not ASIN-linked", m)
+	}
+}
+
+func TestClient_FindBookByISBN_ConflictingLinksMatchNothing(t *testing.T) {
+	_, c := newTestServer(t, func(string, map[string]any) (any, error) {
+		return map[string]any{"editions": []any{}, "book_mappings": []map[string]any{
+			{"book_id": 10, "edition": map[string]any{"id": 3, "book_id": 10, "reading_format_id": 2}},
+			{"book_id": 11, "edition": map[string]any{"id": 5, "book_id": 11, "reading_format_id": 2}},
+		}}, nil
+	})
+	if m, found, err := c.FindBookByISBN(context.Background(), "", "B08GB58KD5"); err != nil || found {
+		t.Errorf("FindBookByISBN() = %+v, %v, %v; want no exact match when links disagree", m, found, err)
+	}
+}

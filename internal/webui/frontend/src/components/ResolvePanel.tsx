@@ -63,7 +63,13 @@ export default function ResolvePanel({ book, onConfirm, confirming = false, onIm
             Not on Hardcover? Hardcover can add it from Audible, with the narrator, length and cover. If Hardcover has
             exactly one book with this title and author, the audiobook is added to that book instead of a new one.
           </p>
-          <AddFromAudible asin={book.asin} label="Add to Hardcover from Audible" onAdded={onImported} />
+          <AddFromAudible
+            key={book.asin}
+            asin={book.asin}
+            label="Add to Hardcover from Audible"
+            initiallyPending={book.importPending}
+            onAdded={onImported}
+          />
         </div>
       )}
     </div>

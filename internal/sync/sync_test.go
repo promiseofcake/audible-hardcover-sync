@@ -41,6 +41,7 @@ type fakeHardcover struct {
 	audioEditionByBook map[int64]int64 // bookID → edition_id returned by FindDefaultEdition
 	searchErr          error
 	searched           []string                     // SearchBooks queries, in order
+	defaultEditionErr  error                        // returned by FindDefaultEdition when set
 	identifierLookups  int                          // FindBookByISBN calls
 	userBooks          map[int64]hardcover.UserBook // pre-seeded cache for FetchUserBooks
 	inserted           map[int64]upsertCall         // bookID → call
@@ -169,6 +170,9 @@ func (f *fakeHardcover) read(id, userBookID int64) hardcover.Read {
 }
 
 func (f *fakeHardcover) FindDefaultEdition(ctx context.Context, bookID int64) (hardcover.BookMatch, error) {
+	if f.defaultEditionErr != nil {
+		return hardcover.BookMatch{}, f.defaultEditionErr
+	}
 	if ed, ok := f.audioEditionByBook[bookID]; ok {
 		return hardcover.BookMatch{BookID: bookID, EditionID: int64Ptr(ed), Audiobook: true}, nil
 	}

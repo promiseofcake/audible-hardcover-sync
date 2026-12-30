@@ -207,10 +207,33 @@ func TestTitlesMatch(t *testing.T) {
 		{"It: A Novel", "It", false},
 		{"Dune", "Dune Messiah", false},
 		{"", "", false},
+		{"Foundation", "Foundation: The Complete Trilogy", false},
+		{"Dune", "Dune: The Graphic Novel", false},
+		{"The Hobbit: An Illustrated Companion", "The Hobbit", false},
+		{"Educated: A Memoir", "Educated", true},
 	}
 	for _, tt := range tests {
 		if got := TitlesMatch(tt.a, tt.b); got != tt.want {
 			t.Errorf("TitlesMatch(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
 		}
+	}
+}
+
+func TestBestMatch_MeaningfulOneSidedSubtitleStaysBelowStrict(t *testing.T) {
+	for _, tt := range []struct{ audible, hardcover, author string }{
+		{"Foundation", "Foundation: The Complete Trilogy", "Isaac Asimov"},
+		{"Dune", "Dune: The Graphic Novel", "Frank Herbert"},
+		{"The Hobbit", "The Hobbit: An Illustrated Companion", "J. R. R. Tolkien"},
+		{"Dune: The Graphic Novel", "Dune", "Frank Herbert"},
+	} {
+		_, score, _ := BestMatch(tt.audible, tt.author, []CandidateInfo{{Title: tt.hardcover, Author: tt.author}})
+		if score >= 0.95 {
+			t.Errorf("BestMatch(%q, %q) = %v, want below Strict", tt.audible, tt.hardcover, score)
+		}
+	}
+	// A legitimate edition subtitle still matches.
+	_, score, _ := BestMatch("Educated: A Memoir", "Tara Westover", []CandidateInfo{{Title: "Educated", Author: "Tara Westover"}})
+	if score < 0.95 {
+		t.Errorf("Educated score = %v, want a match", score)
 	}
 }

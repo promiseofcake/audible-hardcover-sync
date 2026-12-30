@@ -159,3 +159,53 @@ func TestImportAudible_MissingScope(t *testing.T) {
 		t.Fatalf("ImportAudible() error = %v, want ErrInsufficientScope naming write:catalog:append", err)
 	}
 }
+
+func checkServer(t *testing.T, status map[string]any, mappings []any) *Client {
+	t.Helper()
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		if strings.Contains(query, "VerifyImportedEdition") {
+			return map[string]any{"editions": []map[string]any{{"id": 55, "book_id": 10, "reading_format_id": 2}}}, nil
+		}
+		statuses := []any{}
+		if status != nil {
+			status["external_id"] = "B08GB58KD5:us"
+			status["platform_id"] = AudiblePlatformID
+			statuses = append(statuses, status)
+		}
+		return map[string]any{"book_import_statuses": statuses, "book_mappings": mappings}, nil
+	})
+	return c
+}
+
+func TestCheckAudibleImport_Statuses(t *testing.T) {
+	ctx := context.Background()
+	// Finished without an edition id, but the Audible link names it.
+	c := checkServer(t, map[string]any{"status": "loaded", "book_id": 10}, []any{map[string]any{"state": "loaded", "book_id": 10, "edition_id": 55}})
+	if res, err := c.CheckAudibleImport(ctx, "B08GB58KD5", nil); err != nil || res.Pending || res.EditionID != 55 {
+		t.Errorf("loaded without edition id = %+v, %v; want edition 55 from the link", res, err)
+	}
+	// An unknown status is an error, not pending forever.
+	c = checkServer(t, map[string]any{"status": "exploded"}, []any{})
+	if _, err := c.CheckAudibleImport(ctx, "B08GB58KD5", nil); !errors.Is(err, ErrImportFailed) {
+		t.Errorf("unknown status error = %v, want ErrImportFailed", err)
+	}
+	// A terminal failure names Hardcover's reason.
+	c = checkServer(t, map[string]any{"status": "not_found", "error": "No such ASIN"}, []any{})
+	if _, err := c.CheckAudibleImport(ctx, "B08GB58KD5", nil); !errors.Is(err, ErrImportFailed) || !strings.Contains(err.Error(), "No such ASIN") {
+		t.Errorf("not_found error = %v", err)
+	}
+	// Fetching stays pending.
+	c = checkServer(t, map[string]any{"status": "fetching"}, []any{})
+	if res, err := c.CheckAudibleImport(ctx, "B08GB58KD5", nil); err != nil || !res.Pending {
+		t.Errorf("fetching = %+v, %v; want pending", res, err)
+	}
+}
+
+func TestImportAudible_UnexpectedStatusIsAnError(t *testing.T) {
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		return map[string]any{"upsert_book": map[string]any{"status": "weird"}}, nil
+	})
+	if _, err := c.ImportAudible(context.Background(), "B08GB58KD5", nil); !errors.Is(err, ErrImportFailed) {
+		t.Fatalf("ImportAudible() error = %v, want ErrImportFailed", err)
+	}
+}

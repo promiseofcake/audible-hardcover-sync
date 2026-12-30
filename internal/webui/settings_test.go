@@ -88,7 +88,14 @@ func (f *fakeService) Sync(context.Context) (state.SyncReport, error) {
 	}
 	return state.SyncReport{}, nil
 }
-func (f *fakeService) Syncing() bool                              { return f.syncing }
+func (f *fakeService) Syncing() bool { return f.syncing }
+
+func (f *fakeService) Exclusive(fn func() error) error {
+	if f.syncing {
+		return app.ErrSyncRunning
+	}
+	return fn()
+}
 func (f *fakeService) LastSync() (*state.SyncReport, error)       { return &state.SyncReport{Synced: 2}, nil }
 func (f *fakeService) ResetSync() error                           { return f.resetErr }
 func (f *fakeService) NotifyTargets() ([]app.NotifyTarget, error) { return f.targets, nil }

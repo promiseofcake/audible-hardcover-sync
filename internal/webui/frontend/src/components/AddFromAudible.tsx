@@ -9,27 +9,27 @@ interface AddFromAudibleProps {
   // Hardcover finds the book or creates it.
   hardcoverBookId?: number
   label: string
+  // True when the server says an import is already pending, after a reload.
+  initiallyPending?: boolean
   onAdded: (result: AudibleImportResult) => void
 }
 
 // AddFromAudible runs Hardcover's own Audible import for one book, which
 // adds the audiobook edition, with Audible's narrator, length and cover, to
 // Hardcover's shared catalog. It only runs when the user presses it.
-export default function AddFromAudible({ asin, hardcoverBookId, label, onAdded }: AddFromAudibleProps) {
+export default function AddFromAudible({ asin, hardcoverBookId, label, initiallyPending = false, onAdded }: AddFromAudibleProps) {
   const [busy, setBusy] = useState(false)
-  const [pending, setPending] = useState(false)
-  // The book the server anchored a pending import to, so Check again
-  // checks against the same book.
-  const [anchor, setAnchor] = useState<number | undefined>(hardcoverBookId)
+  // The server keeps a pending import and the book it started with, so
+  // Check again needs nothing from here and survives a reload.
+  const [pending, setPending] = useState(initiallyPending)
   const [error, setError] = useState<string | null>(null)
 
   const run = async (check: boolean) => {
     setBusy(true)
     setError(null)
     try {
-      const result = await importFromAudible(asin, check ? anchor : hardcoverBookId, check)
+      const result = await importFromAudible(asin, hardcoverBookId, check)
       if (result.status === 'pending') {
-        setAnchor(result.hardcoverBookId || hardcoverBookId)
         setPending(true)
       } else {
         setPending(false)

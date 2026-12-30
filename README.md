@@ -300,7 +300,8 @@ library.
 
 - **Editions** lists synced books whose audiobook edition is missing on
   Hardcover, or isn't linked to your Audible copy. Books synced before this
-  version are checked a few at a time, 25 per sync. **Add from Audible**
+  version are checked a few at a time, 25 per sync, and books still
+  missing one are checked again weekly, since anyone can add it. **Add from Audible**
   imports the audiobook as an edition of the book it's matched to, next to
   its ebook and print editions. **View on Hardcover** opens the book, where
   you can report anything else that's wrong (authors, duplicates) for a
@@ -308,12 +309,16 @@ library.
 - **Matches** offers **Add to Hardcover from Audible** under the search
   results for a book that isn't on Hardcover. If Hardcover has exactly one
   book with the same title and author, the audiobook is added to that book
-  instead of as a new one. The book is matched to the result and syncs on
-  the next run.
+  instead of as a new one. A subtitle like "A Novel" doesn't count as a
+  difference, but "The Graphic Novel" does, and a book Audible lists no
+  author for is never attached automatically. The book is matched to the
+  result and syncs on the next run.
 
-An import that takes a while shows **Check again**, which reads its status
-without importing again. Each book is imported once and then leaves
-Editions, even if Hardcover reuses an existing edition without linking it
+The server always chooses which Hardcover book the audiobook is added to,
+and never imports one book twice at once. An import that takes a while
+shows **Check again**, which reads its status without importing again,
+against the same book, even after a reload. No sync runs during an
+import. Each book is imported once and then leaves Editions, even if Hardcover reuses an existing edition without linking it
 to the ASIN; the match is still saved, and **View on Hardcover** is where
 to report the missing link. Your Hardcover entry for a book keeps its
 current edition, except a Want to Read entry, which moves to the linked
@@ -347,9 +352,10 @@ Finished books**.
   checking both Hardcover's edition records and its Audible links, and
   keeps the audiobook edition that carries the ASIN. Otherwise it falls
   back to a confidence-scored fuzzy match, searching Hardcover by title
-  and author, then by title alone when that finds nothing. Every listed
-  author counts, and a subtitle on one side only doesn't; two books with
-  the same series prefix and different subtitles don't match. The fuzzy threshold is set under
+  and author, then by title alone. Every listed author counts. A subtitle
+  like "A Novel" on one side only doesn't count against a match; one that
+  names something else, like "The Complete Trilogy", does, and two books
+  with the same series prefix and different subtitles don't match. The fuzzy threshold is set under
   **Setup → Preferences**: Strict (0.95, default), Medium (0.75) or Loose
   (0.55). The edition chosen for each book is remembered, including books
   matched by hand.

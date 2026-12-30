@@ -87,6 +87,7 @@ export default function EditionsPage() {
                   asin={book.asin}
                   hardcoverBookId={book.hardcoverBookId}
                   label="Add from Audible"
+                  initiallyPending={book.importPending}
                   onAdded={(result) => handleAdded(book, result)}
                 />
                 {book.slug && (

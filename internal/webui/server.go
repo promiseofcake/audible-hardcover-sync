@@ -72,6 +72,9 @@ type unmatchedBookDTO struct {
 	Status          string  `json:"status"`
 	PercentComplete float64 `json:"percentComplete"`
 	CoverURL        string  `json:"coverUrl,omitempty"`
+	// ImportPending means an Audible import started and Hardcover was
+	// still fetching it. Only the detail endpoint sets it.
+	ImportPending bool `json:"importPending,omitempty"`
 }
 
 func toUnmatchedBookDTO(bs state.BookState) unmatchedBookDTO {
@@ -124,7 +127,14 @@ func (s *Server) handleAPIUnmatchedDetail(w http.ResponseWriter, r *http.Request
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, toUnmatchedBookDTO(*bs))
+	dto := toUnmatchedBookDTO(*bs)
+	pending, err := s.store.PendingImport(asin)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	dto.ImportPending = pending != nil
+	writeJSON(w, http.StatusOK, dto)
 }
 
 type searchResultDTO struct {
