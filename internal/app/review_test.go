@@ -255,6 +255,10 @@ func TestPreviewRemove(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if got.Plan == "" {
+				t.Error("PreviewRemove() gave no plan")
+			}
+			got.Plan = ""
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("PreviewRemove() = %#v, want %#v", got, tt.want)
 			}
@@ -350,7 +354,7 @@ func TestRemove_NoActions(t *testing.T) {
 	if _, err := a.PreviewRemove(context.Background(), "B1"); !errors.Is(err, ErrNothingToRemove) {
 		t.Errorf("PreviewRemove() error = %v, want ErrNothingToRemove", err)
 	}
-	if err := a.Remove(context.Background(), "B1"); !errors.Is(err, ErrNothingToRemove) {
+	if err := a.Remove(context.Background(), "B1", "any"); !errors.Is(err, ErrNothingToRemove) {
 		t.Errorf("Remove() error = %v, want ErrNothingToRemove", err)
 	}
 }
@@ -389,14 +393,20 @@ func TestRemove_PromotedPartialFailureRetries(t *testing.T) {
 	f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {}}, failOn: "delete read 12"}
 	a.removeHC = f
 	seedActions(t, a, state.SyncAction{Kind: state.ActionPromoted, UserBookID: 200, PrevStatusID: hardcover.StatusWantToRead, CreatedReadIDs: []int64{11, 12}})
-	if err := previewAndRemove(a); err == nil {
+	p, err := a.PreviewRemove(context.Background(), "B1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Remove(context.Background(), "B1", p.Plan); err == nil {
 		t.Fatal("Remove() error = nil, want the read delete failure")
 	}
 	if has, _ := a.store.HasActions("B1"); !has {
 		t.Fatal("actions cleared after a failure, want kept for retry")
 	}
+	// The log is kept and nothing else changed, so the dialog's plan still
+	// holds for the retry.
 	f.failOn, f.calls = "", nil
-	if err := a.Remove(context.Background(), "B1"); err != nil {
+	if err := a.Remove(context.Background(), "B1", p.Plan); err != nil {
 		t.Fatalf("retry Remove() error = %v", err)
 	}
 	if want := []string{"delete read 11", "delete read 12", "status 200 1"}; !reflect.DeepEqual(f.calls, want) {
@@ -409,27 +419,35 @@ func TestRemove_PromotedPartialFailureRetries(t *testing.T) {
 	}
 }
 
-// previewAndRemove shows the plan, as the Remove dialog does, then confirms.
+// previewAndRemove shows the plan, as the Remove dialog does, then confirms
+// with it.
 func previewAndRemove(a *App) error {
-	if _, err := a.PreviewRemove(context.Background(), "B1"); err != nil {
+	p, err := a.PreviewRemove(context.Background(), "B1")
+	if err != nil {
 		return err
 	}
-	return a.Remove(context.Background(), "B1")
+	return a.Remove(context.Background(), "B1", p.Plan)
 }
 
-// Remove deletes nothing it didn't show: without a preview, or when the
-// plan changed after it (the user added a review, a sync logged a write).
+// Remove deletes nothing it didn't show: with no plan, a made-up one, or
+// when the plan changed after the preview (a review added, a read replaced,
+// a sync logged a write).
 func TestRemove_RefusesAPlanItDidNotShow(t *testing.T) {
-	inserted := state.SyncAction{Kind: state.ActionInserted, UserBookID: 200}
+	inserted := state.SyncAction{Kind: state.ActionInserted, UserBookID: 200, CreatedReadIDs: []int64{11}}
 	tests := []struct {
 		name   string
+		plan   func(shown string) string
 		change func(a *App, f *fakeRemover)
 	}{
-		{"no preview", nil},
-		{"review added after the preview", func(_ *App, f *fakeRemover) {
-			f.details[200] = &hardcover.UserBookDetails{HasReview: true}
+		{"no plan", func(string) string { return "" }, nil},
+		{"made-up plan", func(string) string { return "abc" }, nil},
+		{"review added after the preview", nil, func(_ *App, f *fakeRemover) {
+			f.details[200] = &hardcover.UserBookDetails{HasReview: true, ReadIDs: []int64{11}}
 		}},
-		{"a sync logged a write after the preview", func(a *App, _ *fakeRemover) {
+		{"read replaced, same summary", nil, func(_ *App, f *fakeRemover) {
+			f.details[200] = &hardcover.UserBookDetails{ReadIDs: []int64{11, 31}}
+		}},
+		{"a sync logged a write after the preview", nil, func(a *App, _ *fakeRemover) {
 			if err := a.store.RecordAction(state.SyncAction{ASIN: "B1", Kind: state.ActionReadStarted, UserBookID: 200, ReadID: 12}); err != nil {
 				panic(err)
 			}
@@ -438,16 +456,21 @@ func TestRemove_RefusesAPlanItDidNotShow(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			a := newTestApp(t, nil)
-			f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {}}}
+			f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {ReadIDs: []int64{11, 30}}}}
 			a.removeHC = f
 			seedActions(t, a, inserted)
+			p, err := a.PreviewRemove(context.Background(), "B1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := p.Plan
+			if tt.plan != nil {
+				plan = tt.plan(p.Plan)
+			}
 			if tt.change != nil {
-				if _, err := a.PreviewRemove(context.Background(), "B1"); err != nil {
-					t.Fatal(err)
-				}
 				tt.change(a, f)
 			}
-			if err := a.Remove(context.Background(), "B1"); !errors.Is(err, ErrPlanChanged) {
+			if err := a.Remove(context.Background(), "B1", plan); !errors.Is(err, ErrPlanChanged) {
 				t.Fatalf("Remove() error = %v, want ErrPlanChanged", err)
 			}
 			if len(f.calls) != 0 {
@@ -461,5 +484,42 @@ func TestRemove_RefusesAPlanItDidNotShow(t *testing.T) {
 				t.Fatalf("Remove() after a fresh preview error = %v", err)
 			}
 		})
+	}
+}
+
+// Two tabs: A previews, a review is added on Hardcover, B previews the same
+// book. A's stale confirmation deletes nothing and keeps the log; B's goes
+// ahead. A process-wide "last plan shown" would have let A through.
+func TestRemove_TwoTabs(t *testing.T) {
+	a := newTestApp(t, nil)
+	f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {}}}
+	a.removeHC = f
+	seedActions(t, a, state.SyncAction{Kind: state.ActionInserted, UserBookID: 200})
+	tabA, err := a.PreviewRemove(context.Background(), "B1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.details[200] = &hardcover.UserBookDetails{HasReview: true}
+	tabB, err := a.PreviewRemove(context.Background(), "B1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(tabB.AlsoDeletes, []string{"your review"}) {
+		t.Fatalf("tab B shows %v, want your review", tabB.AlsoDeletes)
+	}
+	if err := a.Remove(context.Background(), "B1", tabA.Plan); !errors.Is(err, ErrPlanChanged) {
+		t.Fatalf("tab A Remove() error = %v, want ErrPlanChanged", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("tab A made Hardcover calls %v, want none", f.calls)
+	}
+	if has, _ := a.store.HasActions("B1"); !has {
+		t.Fatal("tab A cleared the action log, want kept")
+	}
+	if err := a.Remove(context.Background(), "B1", tabB.Plan); err != nil {
+		t.Fatalf("tab B Remove() error = %v", err)
+	}
+	if want := []string{"delete entry 200"}; !reflect.DeepEqual(f.calls, want) {
+		t.Errorf("tab B calls = %v, want %v", f.calls, want)
 	}
 }
