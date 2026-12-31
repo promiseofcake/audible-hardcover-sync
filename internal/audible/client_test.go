@@ -232,3 +232,21 @@ func TestResponseGroupsIncludeProfileSharing(t *testing.T) {
 		t.Errorf("responseGroups missing %q; got %v", "profile_sharing", responseGroups)
 	}
 }
+
+func TestToLibraryItem_SharedFromJSON(t *testing.T) {
+	// Book.UnmarshalJSON once dropped origin_type, so Shared was never set
+	// for a real library.
+	for raw, want := range map[string]bool{
+		`{"asin":"B000000001","origin_type":"Sharing"}`:  true,
+		`{"asin":"B000000002","origin_type":"Purchase"}`: false,
+		`{"asin":"B000000003"}`:                          false,
+	} {
+		var b audiblesdk.Book
+		if err := json.Unmarshal([]byte(raw), &b); err != nil {
+			t.Fatal(err)
+		}
+		if got := toLibraryItem(b).Shared; got != want {
+			t.Errorf("%s: Shared = %v, want %v", raw, got, want)
+		}
+	}
+}

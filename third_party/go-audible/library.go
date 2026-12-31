@@ -229,6 +229,7 @@ func (b *Book) UnmarshalJSON(data []byte) error {
 		LibraryStatus       LibraryStatus   `json:"library_status,omitempty"`
 		ProvidedReview      *ProvidedReview `json:"provided_review,omitempty"`
 		ProfileSharing      *ProfileSharing `json:"profile_sharing,omitempty"`
+		OriginType          string          `json:"origin_type"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -261,6 +262,7 @@ func (b *Book) UnmarshalJSON(data []byte) error {
 	b.LibraryStatus = raw.LibraryStatus
 	b.ProvidedReview = raw.ProvidedReview
 	b.ProfileSharing = raw.ProfileSharing
+	b.OriginType = raw.OriginType
 
 	// Initialize identifier fields before classification.
 	b.ASIN, b.ISBN10, b.ISBN13, b.OtherID = "", "", "", ""
