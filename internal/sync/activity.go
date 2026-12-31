@@ -38,7 +38,7 @@ func completionDate(item audible.LibraryItem) *time.Time {
 		return nil
 	}
 	t := *item.FinishedAt
-	if item.LastListened != nil && item.LastListened.Before(t) && (item.IsFinished || item.PercentComplete >= finishedPercent) {
+	if item.LastListened != nil && item.LastListened.Before(t) && item.PercentComplete >= finishedPercent {
 		t = *item.LastListened
 	}
 	return &t
@@ -123,14 +123,14 @@ func changedSince(item audible.LibraryItem, status state.Status, prior *state.Bo
 	return item.FinishedAt != nil && (prior.MarkedAt == nil || !item.FinishedAt.Equal(*prior.MarkedAt))
 }
 
-// dateChanged fills in LastListened for the books whose state changed, with
-// one batched request per few dozen books. A failure leaves them undated,
-// which only makes the rules more careful.
-func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) {
+// dateChanged returns the ASINs that must wait for a retry. A partial
+// response proves nothing about missing entries, including later batches.
+func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) map[string]bool {
 	ll, ok := d.Audible.(LastListener)
 	if !ok {
-		return
+		return nil
 	}
+	deferred := make(map[string]bool)
 	var asins []string
 	idx := map[string][]int{}
 	for i, item := range items {
@@ -139,7 +139,14 @@ func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) {
 			continue
 		}
 		prior, err := d.Store.Get(item.ASIN)
-		if err != nil || !changedSince(item, status, prior) {
+		if err != nil {
+			deferred[item.ASIN] = true
+			continue
+		}
+		if !changedSince(item, status, prior) {
+			if importBaseline(prior, d.StartDate) {
+				items[i].LastListened = prior.LastListenedAt
+			}
 			continue
 		}
 		if _, seen := idx[item.ASIN]; !seen {
@@ -148,11 +155,16 @@ func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) {
 		idx[item.ASIN] = append(idx[item.ASIN], i)
 	}
 	if len(asins) == 0 {
-		return
+		return deferred
 	}
 	times, err := ll.LastListened(ctx, asins)
 	if err != nil {
 		slog.Error("date changed books", "books", len(asins), "error", err)
+		for _, asin := range asins {
+			if _, known := times[asin]; !known {
+				deferred[asin] = true
+			}
+		}
 	}
 	for asin, t := range times {
 		for _, i := range idx[asin] {
@@ -160,6 +172,20 @@ func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) {
 			items[i].LastListened = &t
 		}
 	}
+	return deferred
+}
+
+// An earlier cutoff can admit previously excluded activity. Never replay
+// a matched book, even if its original baseline timestamp is still stored.
+func importBaseline(prior *state.BookState, since *time.Time) bool {
+	if since == nil || prior == nil || prior.BaselineAt == nil || prior.HardcoverBookID != nil || prior.Unmatched {
+		return false
+	}
+	at := prior.LastListenedAt
+	if prior.Status == state.StatusFinished {
+		at = prior.CompletedAt
+	}
+	return at != nil && !at.Before(*since)
 }
 
 // startDateBaseline decides a book seen for the first time against the
@@ -196,14 +222,11 @@ func startDateBaseline(d Deps, item audible.LibraryItem, status state.Status) bo
 	return true
 }
 
-// closeOrder decides whether the open read on a Currently Reading entry is
-// the one an Audible completion closes. ok is false with a reason to hold
-// the book when the order is unknown or the read started after it.
-func closeOrder(existing hardcover.UserBook, completed *time.Time) (ok bool, reason string) {
+// Check the exact read being closed, including a tracked re-listen.
+func closeOrder(read *hardcover.Read, completed *time.Time) (ok bool, reason string) {
 	if completed == nil {
 		return false, "finished on Audible with no finish time, so the read it closes is unknown"
 	}
-	read := hardcover.NewestOpen(existing.OpenReads)
 	if read == nil {
 		return false, "finished on Audible, but Hardcover has no open read to close"
 	}

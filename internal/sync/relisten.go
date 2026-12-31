@@ -36,38 +36,20 @@ func isTailReplay(item audible.LibraryItem) bool {
 	return remaining < tailReplaySeconds
 }
 
-// relistenStart reports whether a book that is Read on Hardcover is being
-// listened to again on Audible, and when that listen started. Hardcover's
-// Read status is the source of truth for "finished"; the evidence for a
-// new listen comes only from Audible, so progress synced to Hardcover from
-// elsewhere (Kobo, CWA) never starts one. Two cases count:
-//
-//  1. Re-listen after an Audible finish: a reset was seen (the book was
-//     back under relistenRestartPercent, listened to after its last
-//     completion; see observe) and the percent has since crossed it. The
-//     read starts on the day of the reset. A newer Audible finish time
-//     alone never counts: it can be a book marked finished long after it
-//     was heard.
-//  2. First listen after reading elsewhere: Audible never finished the
-//     book (no stamp) and its percent went up since the last sync.
-//
-// Weaker evidence on a book Audible finished before (progress without a
-// recorded reset) returns a reason to hold it for a person.
+// A prior finish may have come from another source. In either case
+// require a dated reset before opening a new read.
 func relistenStart(item audible.LibraryItem, status state.Status, existing hardcover.UserBook, prior *state.BookState) (startedAt time.Time, ok bool, holdReason string) {
 	if existing.StatusID != hardcover.StatusRead || status != state.StatusInProgress {
 		return time.Time{}, false, ""
 	}
-	if item.FinishedAt != nil {
-		if prior != nil && prior.ResetSeenAt != nil && item.PercentComplete > relistenRestartPercent {
-			return *prior.ResetSeenAt, true, ""
-		}
-		if prior != nil && item.PercentComplete > relistenRestartPercent && item.PercentComplete > prior.PercentComplete {
-			return time.Time{}, false, "listening again on a finished book, but no restart from the beginning was seen"
-		}
+	if prior == nil || item.PercentComplete <= relistenRestartPercent {
 		return time.Time{}, false, ""
 	}
-	if prior != nil && !prior.Unmatched && item.PercentComplete > prior.PercentComplete {
-		return now(), true, ""
+	if prior.ResetSeenAt != nil {
+		return *prior.ResetSeenAt, true, ""
+	}
+	if item.PercentComplete > prior.PercentComplete {
+		return time.Time{}, false, "listening again on a finished book, but no restart from the beginning was seen"
 	}
 	return time.Time{}, false, ""
 }
@@ -104,11 +86,12 @@ func continueRelisten(ctx context.Context, d Deps, item audible.LibraryItem, sta
 		return false
 	}
 	if status == state.StatusFinished {
-		finishedAt := now()
-		if c := completionDate(item); c != nil {
-			finishedAt = *c
+		finishedAt := completionDate(item)
+		if ok, why := closeOrder(&existing.OpenReads[i], finishedAt); !ok {
+			hold(d, item, why)
+			return false
 		}
-		if err := d.Hardcover.FinishRead(ctx, readID, finishedAt); err != nil {
+		if err := d.Hardcover.FinishRead(ctx, readID, *finishedAt); err != nil {
 			slog.Error("finish hardcover re-listen", "asin", item.ASIN, "read_id", readID, "error", err)
 			return false
 		}
@@ -141,11 +124,11 @@ func syncExisting(ctx context.Context, d Deps, item audible.LibraryItem, status 
 	// Before the re-listen branch: a Currently Reading entry with a tracked
 	// re-listen (moved off Read by hand) is finished by the status move,
 	// which finishes that open read in place and drops the tracking.
-	if existing.StatusID == hardcover.StatusCurrentlyReading && status == state.StatusFinished {
-		return finishCurrentlyReading(ctx, d, item, status, existing, bookID)
-	}
 	if prior != nil && prior.RelistenReadID != nil {
 		return continueRelisten(ctx, d, item, status, existing, prior, bookID)
+	}
+	if existing.StatusID == hardcover.StatusCurrentlyReading && status == state.StatusFinished {
+		return finishCurrentlyReading(ctx, d, item, status, existing, bookID)
 	}
 	startedAt, ok, why := relistenStart(item, status, existing, prior)
 	if ok {
@@ -209,7 +192,7 @@ func finishCurrentlyReading(ctx context.Context, d Deps, item audible.LibraryIte
 		persist(d, item, status, item.PercentComplete, bookID, nil)
 		return false
 	}
-	if ok, why := closeOrder(existing, completed); !ok {
+	if ok, why := closeOrder(hardcover.NewestOpen(existing.OpenReads), completed); !ok {
 		hold(d, item, why)
 		return false
 	}

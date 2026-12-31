@@ -133,7 +133,7 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 	runStart := now().Add(-time.Second)
 
 	// Date the books whose state changed (one request per few dozen).
-	dateChanged(ctx, d, items)
+	deferred := dateChanged(ctx, d, items)
 
 	for _, item := range items {
 		status, statusID, ok := desiredStatus(item)
@@ -147,6 +147,12 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			result.Errored++
 			continue
 		}
+		if deferred[item.ASIN] {
+			// Leave both the snapshot and its evidence untouched for retry.
+			result.Errored++
+			continue
+		}
+		replay := importBaseline(prior, d.StartDate)
 		// Evidence is kept whatever happens to the book next, so a skip,
 		// a review or a restart never loses a completion or a reset.
 		if prior != nil {
@@ -182,7 +188,7 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			continue
 		}
 
-		if prior != nil && !prior.Unmatched && prior.Status == status && !progressedSince(item, status, prior) {
+		if !replay && prior != nil && !prior.Unmatched && prior.Status == status && !progressedSince(item, status, prior) {
 			if prior.HardcoverBookID != nil {
 				markSynced(d, item, rb)
 			}

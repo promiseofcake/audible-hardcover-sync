@@ -163,7 +163,7 @@ optional environment variables, set in `.env` or the service's
 |---|---|---|
 | `HARDCOVER_API_TOKEN` | | Your Hardcover API token, instead of setting it in the UI. When set, the UI can't change it. |
 | `CREDENTIALS_KEY` | | Opt-in: a passphrase that encrypts the saved Audible login and Hardcover token (AES-256-GCM). See [Credentials](#credentials). |
-| `SYNC_START_DATE` | install day | First-sync start date (`YYYY-MM-DD`). A book seen for the first time is written to Hardcover only if it was listened to or finished on or after this date; older books are recorded without a write. Installs that synced before this setting existed keep syncing everything unless it is set. |
+| `SYNC_START_DATE` | install day | First-sync start date (`YYYY-MM-DD`). A book seen for the first time is written to Hardcover only if it was listened to or finished on or after this date; older books are recorded without a write. Moving the date earlier includes previously skipped history on the next sync, without replaying synced books. Installs that synced before this setting existed keep syncing everything unless it is set. |
 
 Everything the tool saves (`state.db`, `credentials.json` and
 `hardcover-token`) goes in the `/data` volume. To change the web UI's port, change the host side of the
@@ -317,12 +317,15 @@ Finished books**.
   - Books that are Currently Reading, Read or Did Not Finish keep their
     edition. On a print or ebook edition, progress is set in pages: 50% of
     a 400-page book is page 200.
-  - Re-listens add a new read. When a book is Read on Hardcover and you
-    start it again on Audible (back at 10% or less), or start the audiobook
-    of a book you read elsewhere, the sync adds a new read to the entry,
-    keeps its progress moving forward, and finishes it when Audible does.
-    The entry stays Read. Progress synced to Hardcover from other apps
-    (Kobo, CWA) never starts a re-listen.
+  - For a book marked Read on Hardcover, the sync looks for a dated restart
+    at 10% or less after the previous completion, followed by progress above
+    10%. This applies even if Audible has no finish timestamp. The entry
+    stays Read. The sync leaves the new read open for review if it cannot
+    place the finish on or after the start of that read.
+  - If a listening-date lookup fails, affected books wait for the next
+    sync. A successful response with no date is handled separately. For
+    books at least 95% complete, an earlier last listen takes precedence
+    over a later manual finish mark.
 - **New entries get.** When a book is not already on Hardcover, the sync
   inserts it with:
   - Status (Read for finished, Currently Reading for in-progress).

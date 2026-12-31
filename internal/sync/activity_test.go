@@ -21,7 +21,7 @@ func TestCompletionDate(t *testing.T) {
 		want *time.Time
 	}{
 		{"heard to 99% in May, marked in December", audible.LibraryItem{PercentComplete: 99, FinishedAt: dec, LastListened: may}, may},
-		{"marked finished at 40%", audible.LibraryItem{PercentComplete: 40, FinishedAt: dec, LastListened: may}, dec},
+		{"marked finished at 40%", audible.LibraryItem{IsFinished: true, PercentComplete: 40, FinishedAt: dec, LastListened: may}, dec},
 		{"played to the end: last listen just after the finish", audible.LibraryItem{IsFinished: true, PercentComplete: 100, FinishedAt: may, LastListened: ptrTime("2026-05-20T21:00:09Z")}, may},
 		{"finished, marked later", audible.LibraryItem{IsFinished: true, PercentComplete: 100, FinishedAt: dec, LastListened: may}, may},
 		{"no last listen", audible.LibraryItem{PercentComplete: 99, FinishedAt: dec}, dec},
@@ -225,6 +225,18 @@ func TestRun_StartDate(t *testing.T) {
 	if len(fh.inserted) != 1 {
 		t.Errorf("inserted after an unchanged run = %v", fh.inserted)
 	}
+	// The mark was in December but the effective finish was in May.
+	start = ptrTime("2026-06-01T00:00:00Z")
+	if got := run(); got.Synced != 0 {
+		t.Fatalf("June cutoff imported a May finish: %+v", got)
+	}
+	start = ptrTime("2026-05-01T00:00:00Z")
+	if got := run(); got.Synced != 1 || fh.inserted[1].userDate == nil || !fh.inserted[1].userDate.Equal(fa.lastListened["OLD"]) {
+		t.Fatalf("expected only the May finish, got %+v, inserts %+v", got, fh.inserted)
+	}
+	if got := run(); got.Synced != 0 {
+		t.Fatalf("replayed a synced row: %+v", got)
+	}
 	fa.items[3].PercentComplete = 25
 	fa.lastListened["STALE"] = *ptrTime("2026-12-30T00:00:00Z")
 	run()
@@ -233,8 +245,8 @@ func TestRun_StartDate(t *testing.T) {
 	}
 }
 
-// Only books whose state changed are dated, and a dating failure leaves
-// them undated without failing the sync.
+// Only books whose state changed are dated, and a failed lookup leaves
+// the change pending for the next sync.
 func TestRun_DatesOnlyChangedBooks(t *testing.T) {
 	fh := newFakeHardcover()
 	fh.byASIN = map[string]int64{"A": 1, "B": 2}
@@ -251,7 +263,36 @@ func TestRun_DatesOnlyChangedBooks(t *testing.T) {
 	if len(fa.asked) != 1 || len(fa.asked[0]) != 1 || fa.asked[0][0] != "B" {
 		t.Errorf("asked = %v, want only B", fa.asked)
 	}
-	if res.Errored != 0 {
-		t.Errorf("result = %+v, want no errors from a dating failure", res)
+	if res.Errored != 1 {
+		t.Errorf("result = %+v, want one deferred lookup", res)
+	}
+	if bs, err := store.Get("B"); err != nil || bs == nil || bs.PercentComplete != 10 {
+		t.Fatalf("failed lookup consumed progress: %+v, err=%v", bs, err)
+	}
+}
+
+func TestRun_PartialDatingFailureDoesNotCloseNewerRead(t *testing.T) {
+	ub := hardcover.UserBook{ID: 200, BookID: 777, StatusID: hardcover.StatusCurrentlyReading,
+		OpenReads: []hardcover.Read{{ID: 450, StartedAt: ptrTime("2026-10-01T00:00:00Z")}}}
+	fh, store := newRelistenFixture(t, ub, nil)
+	fh.byASIN = map[string]int64{"OK": 42}
+	may := ptrTime("2026-05-20T21:00:00Z")
+	fa := &fakeAudible{
+		items: []audible.LibraryItem{
+			{ASIN: "OK", PercentComplete: 10, RuntimeSeconds: 3600},
+			relistenItem(99, false, ptrTime("2026-12-01T00:00:00Z")),
+		},
+		lastListened: map[string]time.Time{"OK": *may},
+		listenErr:    errors.New("second batch failed"),
+	}
+	if r := runDated(t, fa, fh, store); r.Errored != 1 || r.Synced != 1 || len(fh.statusUpdates) != 0 {
+		t.Fatalf("partial lookup: result=%+v updates=%v", r, fh.statusUpdates)
+	}
+	fa.listenErr = nil
+	fa.lastListened["A1"] = *may
+	runDated(t, fa, fh, store)
+	held, err := store.Held()
+	if err != nil || len(held) != 1 || held[0].ASIN != "A1" || len(fh.statusUpdates) != 0 {
+		t.Fatalf("retry: held=%v err=%v updates=%v", held, err, fh.statusUpdates)
 	}
 }

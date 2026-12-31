@@ -178,6 +178,9 @@ func (f *fakeHardcover) read(id, userBookID int64) hardcover.Read {
 	}
 	if o, ok := f.reads[id]; ok {
 		r.Finished = o.finishedAt != nil
+		if !o.startedAt.IsZero() {
+			r.StartedAt = &o.startedAt
+		}
 		r.Progress = hardcover.ReadProgress{Seconds: o.progressSeconds, Pages: o.progressPages, Percent: o.percent}
 	}
 	return r
