@@ -9,8 +9,8 @@ Treat Audible as one source of reading activity, not as the truth about Hardcove
 Upstream already does most of this. It compares each book with the state it last synced (`sync_state`), skips unchanged books, never lowers progress, never downgrades a status, and never edits an entry it didn't create apart from moving progress forward. So the simplest viable design is snapshot-based change detection (Strategy B), formalised and with three gaps closed:
 
 1. **First run is an implicit historical import.** The first sync writes every started or finished book. It should start from a date you choose (decided Dec 31), with a preview.
-2. **An old Audible completion can close a newer read.** A book first seen as finished on Audible, while Hardcover has it Currently Reading (say from Audiobookshelf), is moved to Read with Audible's old finish date. A completion should only close a read when Audible's `finished_at_timestamp` is after that read started.
-3. **A reset without finishing goes unseen.** Progress that drops (a restart from the beginning) is ignored until it passes the last synced percent.
+2. **An old Audible completion can close a newer read.** A book first seen as finished on Audible, while Hardcover has it Currently Reading (say from Audiobookshelf), is moved to Read with Audible's old finish date. A completion should only close a read known to have started before it; unknown order goes to review.
+3. **Rereads rest on weak evidence.** A drop then a small rise can be a seek. Reopening a finished book needs a second finish or a reset that crosses 10% upward; anything weaker goes to review.
 
 Audible exposes one reliable activity timestamp in today's library call, `finished_at_timestamp`. It has a per-book last-listened timestamp (`last_position_heard.last_updated`) only through a separate per-book content call. That makes a cheap hybrid possible later: the snapshot finds the few books that changed, and only those cost an extra call to date the activity. I don't recommend building the hybrid until the benchmark and live checks show the snapshot is not enough.
 
@@ -103,17 +103,34 @@ Recommendation: **B now, C later only if needed.** B needs no new API and little
 
 ## 5. Proposed activity detection (Strategy B)
 
-Per book, each sync, with `S` = last synced state, `O` = observed Audible state, `H` = Hardcover entry:
+Per book, each sync. `S` is the last synced state (what this app last confirmed Hardcover reflects, or the baseline), `O` the observed Audible state, `H` the Hardcover entry as read in this run.
 
-1. **No `S` (never synced):** date the book against the start date (section 6). Before it: record `O` as the baseline without writing. On or after it: plan the write. Undated: list for review.
-2. **`O` equals `S`:** no write (today's rule). Hardcover may have moved on; never restore our old view.
-3. **Progress up (`O.percent > S.percent`):** raise progress on `H`'s open read only, never past `H`'s own progress backwards (today's rule).
-4. **Newly finished (`O.finished` and not `S.finished`, or a newer finish stamp):** close the open read only if it started before `O.finishedAt` (or has no start). If `H` has a read started after it, leave `H` alone and list the book as "finished on Audible, still reading elsewhere".
-5. **Progress down by more than 10 points, not finished:** a reset or a seek back. Record it as the new baseline without writing; if it later rises past 10% with no Hardcover read open, treat it as a re-listen (today's re-listen rules).
-6. **Hardcover Read or DNF:** never reopened without a re-listen signal (today's rule).
+1. **No `S` (never synced):** date the book against the start date (section 6). Before it: record `O` as the baseline, no write. On or after it: plan the write. Undated: list for review, no write.
+2. **`O` equals `S`:** no write. Hardcover may have moved on; never restore our old view.
+3. **Progress up (`O.percent > S.percent`):** write `O` to `H`'s open read only if it is above the progress just read from `H` (`H.read.progress`). The guarantee is scoped to that observation; see section 7 for what remains.
+4. **Progress down, not finished:** a reset or a seek back; the two can't be told apart (80% → 65% → 66% may be a seek). Record `O` as the new `S`, no write. Later rises write only under rule 3, so nothing on Hardcover goes backwards.
+5. **Newly finished** (`O.finished` and not `S.finished`, or `O.finishedAt` newer than `S.finishedAt`): close `H`'s open read only when the order is known:
+   - the read started before `O.finishedAt` → close it with that date;
+   - the read started after it → leave `H` alone; list "finished on Audible, still reading elsewhere";
+   - the read has no start date, or `O.finishedAt` is missing → order unknown → **review**, no write, unless the action log shows this app opened that read (then it is ours to close).
+   - no open read and `H` is Want to Read or absent → today's rules (promote or insert with Audible's date).
+6. **Hardcover Read or DNF** is reopened (a new read) only on strong evidence of a re-listen:
+   - `O.finishedAt` is newer than `H`'s last finish date (a second finish on Audible), or
+   - the book was finished in `S`, is now unfinished, and its percent **crossed** 10% upward between two observations (seen below 10%, then at or above it). Being above 10% after a drop is not enough.
+   - Anything weaker (a drop, a partial rise, no finish date on either side) goes to **review** with the evidence, never a write.
 7. **Edition:** never changed by progress or completion writes (an edition move is its own planned operation, design doc recommendation 7).
 
-`S` advances only after the write it implies succeeds, so a failed write is retried and never silently lost. Observation (`review_books`) and sync (`sync_state`) stay separate, as they are today.
+### What each outcome does to `S`
+
+| Outcome | Hardcover | `S` |
+| --- | --- | --- |
+| Baseline (before start date) | No write | Set to `O`, `baseline_at` = now |
+| Intentional skip (rule 2, 4, `H` already ahead, edition mismatch) | No write | Set to `O`: the change is consumed on purpose, with the reason logged |
+| Sent to review (rules 1, 5, 6) | No write | **Unchanged**: re-evaluated next run until someone decides |
+| Write confirmed | Written | Set to `O` |
+| Write failed, timed out or quota hit | Unknown | **Unchanged**: the change stays pending |
+
+Example: a book baselined at 20% (`S` = 20). Audible shows 25%, `H` shows 20%: plan "progress 25%". The write times out, so `S` stays 20. Next run, Audible still 25%: re-read `H`. If `H` shows 25%, the write landed: set `S` = 25, no write. If `H` shows 20%, write again. If Audible has moved to 30% meanwhile, write 30%. The failed attempt never consumes the change.
 
 ## 6. First run, start date and historical import
 
@@ -136,15 +153,19 @@ Before building this, one read-only live check on your library: does `last_updat
 
 No direct communication, shared database, lock or coordinator. What each writer can guarantee on its own:
 
-- Never lower progress, never downgrade status, never reopen Read or DNF without a re-listen, never change an edition or dates it didn't write.
+- Never write a progress value at or below the one it just read from Hardcover; never downgrade status; never reopen Read or DNF without strong re-listen evidence (rule 6); never change an edition or dates it didn't write.
 - Write only on new evidence from its own source; never re-publish an unchanged snapshot.
-- Finish only reads that started before the finish.
+- Finish only reads whose order against the finish is known (rule 5).
 
-What remains impossible without coordination, and is documented as a limitation: two tools advancing the same open read can't be told apart from one tool; the later write wins, but neither lowers progress. A finish from Audible and a re-listen started in ABS within the same sync window can still race. With ABS in active-progress-only mode, ABS never writes completions, so completions for books heard in ABS reach Hardcover only from Audible (if the book is in both) or by hand.
+What remains, and is documented as a limitation:
+
+- **Read-then-write race.** Both writers read 30%; ABS writes 80%, then this app writes 50%. Each write was above what its writer saw, but the final value regresses to 50%. A conditional update (`where progress_seconds < X`) would close this, but Hardcover's mutations take an id and an object, and a conditional form is unverified. Until it is, the guarantee is only "never below the value this run observed", and the window is the time between the read and the write (milliseconds, once per book per sync). The next run of either tool restores the higher value only if its own source has it.
+- A finish from Audible and a re-listen started in ABS within the same sync window can still race.
+- With ABS in active-progress-only mode, ABS never writes completions, so completions for books heard in ABS reach Hardcover only from Audible (if the book is in both) or by hand.
 
 ## 8. Persistence
 
-No new tables. One column: `sync_state.baseline_at` (when the book was first recorded without writing), so rule 1 can tell baseline books from synced ones. Optional for C: `review_books.last_listened_at`. Upstream's `sync_state` and `review_books` already separate synced from observed.
+No new tables. On `sync_state`: `baseline_at` (set when a book is recorded without a write, so rule 1 can tell baseline books from synced ones) and `finished_at` (the Audible finish time last synced, for rules 5 and 6). Review items reuse `review_books` with a reason. The start date is a setting. Optional for C: `review_books.last_listened_at`. Upstream's `sync_state` and `review_books` already separate synced from observed.
 
 ## 9. Configuration
 
@@ -160,8 +181,8 @@ No activity window: Audible has no sessions to window. Existing installs stay on
 
 ## 10. Failure and retry
 
-- Mutations are never retried at the transport level (today). A timed-out write is checked against Hardcover on the next sync before anything else is written for that book.
-- `sync_state` advances only on success, so an outage keeps the change pending; the next sync sees `O` differ from `S` and tries again.
+- `S` changes only as the table in section 5 says: a failed, timed-out or quota-stopped write leaves it unchanged, so the change stays pending.
+- Mutations are never retried at the transport level (today). Before writing a book whose last attempt failed or timed out, the next run re-reads `H` and treats a value that already matches `O` as a confirmed write.
 - Quota exhaustion stops the run (today) and leaves the rest pending the same way.
 
 ## 11. Request cost
@@ -170,19 +191,32 @@ B adds no Audible or Hardcover requests during normal syncs; it removes writes, 
 
 ## 12. Tests
 
-Plan-level tests (design doc recommendation 4) for each row of the scenario table: unchanged progress; first discovery with history (before the start date, after it, undated); Audible 20% and Hardcover 60%; Audible 80% and Hardcover 60%; old completion vs newer open read; newly observed completion; manual edition kept; another app advanced progress; progress drop then rise; a failed write then retry; a timed-out write; no timestamps. The benchmark's fake Hardcover gains user-book state for these.
+Plan-level tests (design doc recommendation 4), with user-book state in the benchmark's fake Hardcover:
+
+- unchanged progress;
+- first discovery: before the start date, after it, undated;
+- Audible 20% vs Hardcover 60% (skip), Audible 80% vs Hardcover 60% (write);
+- baselined at 20%, Audible 25%, write times out; next run with `H` at 25% (record, no write), at 20% (write again), and Audible at 30% (write 30%);
+- an intentional skip consumes the change; a review item doesn't;
+- old completion vs newer open read; newly observed completion;
+- completion with no start date on the open read; completion with no Audible finish time; both missing; the read opened by this app (closes);
+- drop 80% → 65% → 66% (no write); finished book reset to 5% then 12% (reopen); finished book at 65% (review, no reopen);
+- second finish on Audible newer than Hardcover's last finish (reopen and finish);
+- manual edition kept; another app advanced progress;
+- the read-then-write race, as a documented failing scenario.
 
 ## 13. Known limitations
 
 - No listening timestamps without an extra call, so ordering against other writers is approximate.
-- A reset is indistinguishable from a long seek backwards until progress rises again.
-- Concurrent writers on the same read can't be detected, only kept from going backwards.
+- A reset and a long seek backwards can't be told apart; both just become the new baseline.
+- The read-then-write race in section 7: a lower value can land after a higher one.
+- Books whose completion order is unknown wait for a person.
 
 ## 14. Recommended approach and upstream fit
 
-1. Fix rule 4 (old completion closing a newer read) as a small upstream bug fix: clear standalone value.
+1. Fix rule 5 (old completion closing a newer read; unknown order to review) as a small upstream bug fix: clear standalone value.
 2. Add the first-run start date, with its preview and per-book dating, as one upstream PR after the plan/dry-run refactor (design doc roadmap step 11), once the live check in section 6 confirms `last_updated`.
-3. Add the reset rule with tests.
+3. Add the re-listen rules (rule 6) with tests.
 4. Revisit the hybrid only with benchmark or live evidence.
 
 Each is small and testable, and none needs new infrastructure.
