@@ -1,25 +1,18 @@
 import { useMemo } from 'react'
-import type { ImportItem, UnmatchedBook } from '../types'
+import type { UnmatchedBook } from '../types'
 import { useDebouncedSearch } from '../hooks/useDebouncedSearch'
 import CoverThumb from './CoverThumb'
 import ResultCard, { ResultSkeleton } from './ResultCard'
-import { rankResults, searchPrefill } from '../match'
-import AddFromAudible from './AddFromAudible'
-import { Button } from './ui'
+import { rankResults } from '../match'
 
 interface ResolvePanelProps {
   book: UnmatchedBook
   onConfirm: (hardcoverBookId: number) => void
   confirming?: boolean
-  // Called after Hardcover imported the book from Audible and it was matched.
-  onImported?: (result: ImportItem) => void
-  // Marks the book Not wanted, so it leaves Matches and the sync skips it.
-  onNotWanted?: () => void
-  notWantedBusy?: boolean
 }
 
-export default function ResolvePanel({ book, onConfirm, confirming = false, onImported, onNotWanted, notWantedBusy = false }: ResolvePanelProps) {
-  const { query, setQuery, results, loading, error } = useDebouncedSearch(book.asin, searchPrefill(book))
+export default function ResolvePanel({ book, onConfirm, confirming = false }: ResolvePanelProps) {
+  const { query, setQuery, results, loading } = useDebouncedSearch(book.asin, book.title)
   const { ranked, bestFound } = useMemo(() => rankResults(results, book.title, book.author), [results, book.title, book.author])
 
   return (
@@ -42,7 +35,7 @@ export default function ResolvePanel({ book, onConfirm, confirming = false, onIm
         placeholder="Search Hardcover by title or author"
       />
       <p className="text-xs text-muted mt-2 mb-4">
-        Prefilled with the title and author from Audible. Results update as you type.
+        Prefilled from Audible. Results update as you type.
       </p>
 
       {loading && (
@@ -52,12 +45,7 @@ export default function ResolvePanel({ book, onConfirm, confirming = false, onIm
           <ResultSkeleton />
         </div>
       )}
-      {!loading && error !== null && (
-        <p role="alert" className="text-sm rounded-lg px-3 py-2 bg-burgundy-soft text-burgundy">
-          Couldn't search Hardcover, so it's unknown whether this book is there. Try again in a minute. ({error})
-        </p>
-      )}
-      {!loading && error === null && results.length === 0 && (
+      {!loading && results.length === 0 && (
         <p className="text-sm text-muted">No matches yet — try adjusting the search.</p>
       )}
       <div className="flex flex-col gap-2">
@@ -65,35 +53,6 @@ export default function ResolvePanel({ book, onConfirm, confirming = false, onIm
           <ResultCard key={r.id} result={r} best={bestFound && i === 0} onConfirm={onConfirm} confirming={confirming} />
         ))}
       </div>
-
-      {/* Adding is offered only once a search worked, so an outage or a
-          bad token can't make a book on Hardcover look missing. A pending
-          import still shows, so it can be checked. */}
-      {onImported && (book.importPending || (!loading && error === null)) && (
-        <div className="mt-6 pt-4 border-t border-line">
-          <p className="text-sm text-muted mb-3">
-            Not on Hardcover? Hardcover can add it from Audible, with the narrator, length and cover. If Hardcover has
-            exactly one book with this title and author, the audiobook is added to that book instead of a new one.
-          </p>
-          <AddFromAudible
-            key={book.asin}
-            asin={book.asin}
-            label="Add to Hardcover from Audible"
-            onAdded={onImported}
-          />
-        </div>
-      )}
-
-      {onNotWanted && (
-        <div className="mt-6 pt-4 border-t border-line flex flex-col gap-2 items-start">
-          <p className="text-sm text-muted">
-            Don't want this one on Hardcover? Mark it Not wanted and the sync leaves it alone. You can change that on Review.
-          </p>
-          <Button kind="secondary" busy={notWantedBusy} onClick={onNotWanted}>
-            Not wanted
-          </Button>
-        </div>
-      )}
     </div>
   )
 }

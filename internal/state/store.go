@@ -3,7 +3,6 @@ package state
 import (
 	"database/sql"
 	"fmt"
-	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -72,26 +71,10 @@ func addColumn(db *sql.DB, table, name, ddl string) error {
 	return nil
 }
 
-// busyTimeout is how long a write waits for another connection's write,
-// such as a sync saving a book while the user marks one Not wanted,
-// instead of failing at once with "database is locked".
-const busyTimeout = "_pragma=busy_timeout(10000)"
-
 func Open(path string) (*Store, error) {
-	dsn := path
-	if strings.Contains(dsn, "?") {
-		dsn += "&" + busyTimeout
-	} else {
-		dsn += "?" + busyTimeout
-	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
-	}
-	if strings.HasPrefix(path, ":memory:") {
-		// Each connection to :memory: is a separate, empty database, so an
-		// in-memory store (tests) keeps to one connection.
-		db.SetMaxOpenConns(1)
 	}
 	// The backfill must only run on the Open that creates review_books, so
 	// detect its absence before initReviewBooks creates it.
@@ -100,7 +83,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema + importQueueSchema + editionFixSchema); err != nil {
+	if _, err := db.Exec(schema + settingsSchema + actionsSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
@@ -109,12 +92,6 @@ func Open(path string) (*Store, error) {
 		{"sync_state", "relisten_read_id", `INTEGER`},
 		{"sync_actions", "prev_edition_id", `INTEGER NOT NULL DEFAULT 0`},
 		{"sync_actions", "set_edition_id", `INTEGER NOT NULL DEFAULT 0`},
-		{"book_editions", "imported", `INTEGER NOT NULL DEFAULT 0`},
-		{"import_queue", "failures", `INTEGER NOT NULL DEFAULT 0`},
-		{"sync_actions", "moved_read_ids", `TEXT NOT NULL DEFAULT 'null'`},
-		{"edition_fixes", "from_format", `TEXT NOT NULL DEFAULT ''`},
-		{"edition_fixes", "phase", `TEXT NOT NULL DEFAULT ''`},
-		{"edition_fixes", "plan_read_ids", `TEXT NOT NULL DEFAULT 'null'`},
 	} {
 		if err := addColumn(db, c.table, c.name, c.ddl); err != nil {
 			db.Close()
@@ -126,10 +103,6 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, err
 		}
-	}
-	if err := addColumn(db, "review_books", "clean_checked_at", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		db.Close()
-		return nil, err
 	}
 	return &Store{db: db}, nil
 }
@@ -191,10 +164,7 @@ func (s *Store) Forget(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM sync_state WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("forget %q: %w", asin, err)
 	}
-	if _, err := s.db.Exec(`DELETE FROM edition_fixes WHERE asin = ?`, asin); err != nil {
-		return fmt.Errorf("forget %q: %w", asin, err)
-	}
-	return s.ForgetEdition(asin)
+	return nil
 }
 
 func (s *Store) Upsert(bs BookState) error {

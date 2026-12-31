@@ -1,4 +1,4 @@
-import type { AddMissingPreview, EditionFix, EditionFixPreview, EditionFixResult, EditionFixes, AddMissingResult, CancelImportsResult, ImportItem, ImportQueue, MissingEdition, UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
+import type { UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
 
 async function fetchOK(input: RequestInfo, init?: RequestInit): Promise<Response> {
   const res = await fetch(input, init)
@@ -41,70 +41,6 @@ export async function resolveMatch(asin: string, hardcoverBookId: number): Promi
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ asin, hardcoverBookId }),
   })
-}
-
-// importFromAudible queues Hardcover's import of the Audible audiobook into
-// its catalog, onto hardcoverBookId when given. The queue runs one import
-// at a time; fetchImportQueue follows it.
-export async function importFromAudible(asin: string, hardcoverBookId?: number): Promise<ImportItem> {
-  return fetchJSON('/api/audible-import', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ asin, hardcoverBookId }),
-  })
-}
-
-export function fetchImportQueue(): Promise<ImportQueue> {
-  return fetchJSON('/api/import-queue')
-}
-
-// previewAddMissing lists the books Add all missing would queue.
-export function previewAddMissing(): Promise<AddMissingPreview> {
-  return fetchJSON('/api/import-queue/add-missing')
-}
-
-// addAllMissing queues exactly the books the user confirmed from the
-// preview; any that changed since are skipped.
-export function addAllMissing(books: AddMissingPreview['books']): Promise<AddMissingResult> {
-  return fetchJSON('/api/import-queue/add-missing', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ books: books.map((b) => ({ asin: b.asin, hardcoverBookId: b.hardcoverBookId })) }),
-  })
-}
-
-// cancelImports drops every import not yet sent to Hardcover; sent ones
-// and the running one finish.
-export function cancelImports(): Promise<CancelImportsResult> {
-  return fetchJSON('/api/import-queue/cancel', { method: 'POST' })
-}
-
-// removeImport takes one finished import off the list.
-export async function removeImport(asin: string): Promise<void> {
-  await fetchOK(`/api/import-queue/${encodeURIComponent(asin)}/remove`, { method: 'POST' })
-}
-
-export async function cancelImport(asin: string): Promise<void> {
-  await fetchOK(`/api/import-queue/${encodeURIComponent(asin)}/cancel`, { method: 'POST' })
-}
-
-// clearImports removes the imports that were added from the list.
-export async function clearImports(): Promise<void> {
-  await fetchOK('/api/import-queue/clear', { method: 'POST' })
-}
-
-export function fetchMissingEditions(): Promise<MissingEdition[]> {
-  return fetchJSON('/api/editions/missing')
-}
-
-export async function dismissMissingEdition(asin: string): Promise<void> {
-  await fetchOK(`/api/editions/${encodeURIComponent(asin)}/dismiss`, { method: 'POST' })
-}
-
-// hardcoverBookUrl is the book's page on hardcover.app, where a librarian
-// fix can be reported.
-export function hardcoverBookUrl(slug: string): string {
-  return `https://hardcover.app/books/${encodeURIComponent(slug)}`
 }
 
 function send(method: string, url: string, body?: unknown): Promise<Response> {
@@ -189,55 +125,6 @@ export function previewRemove(asin: string): Promise<RemovePreview> {
   return fetchJSON(`/api/review/${encodeURIComponent(asin)}/remove`)
 }
 
-export async function removeFromHardcover(asin: string, token: string): Promise<void> {
-  await send('POST', `/api/review/${encodeURIComponent(asin)}/remove`, { token })
-}
-
-// previewEditionFixes lists the books on your Hardcover shelf that aren't
-// on the audiobook edition linked to your Audible copy. includeOwn adds
-// the books that were on the shelf before the app.
-export function previewEditionFixes(includeOwn: boolean): Promise<EditionFixPreview> {
-  return fetchJSON(`/api/edition-fixes/preview${includeOwn ? '?own=1' : ''}`)
-}
-
-// editionFixBody is the request that moves exactly these books.
-// includeOwn is the user's "include books that were on my shelf" choice:
-// without it the server moves none of their own entries.
-export function editionFixBody(books: EditionFix[], includeOwn: boolean): string {
-  return JSON.stringify({
-    includeOwn,
-    books: books.map((b) => ({ asin: b.asin, userBookId: b.userBookId, fromEditionId: b.fromEditionId, toEditionId: b.toEditionId })),
-  })
-}
-
-// queueEditionFixes moves exactly the books confirmed from the preview;
-// any that changed since are skipped.
-export function queueEditionFixes(books: EditionFix[], includeOwn: boolean): Promise<EditionFixResult> {
-  return fetchJSON('/api/edition-fixes', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: editionFixBody(books, includeOwn),
-  })
-}
-
-// retryEditionFix moves the reads a part-done move left behind.
-export async function retryEditionFix(asin: string): Promise<void> {
-  await fetchOK(`/api/edition-fixes/${encodeURIComponent(asin)}/retry`, { method: 'POST' })
-}
-
-export function fetchEditionFixes(): Promise<EditionFixes> {
-  return fetchJSON('/api/edition-fixes')
-}
-
-export function cancelEditionFixes(): Promise<{ cancelled: number }> {
-  return fetchJSON('/api/edition-fixes/cancel', { method: 'POST' })
-}
-
-export async function clearEditionFixes(): Promise<void> {
-  await fetchOK('/api/edition-fixes/clear', { method: 'POST' })
-}
-
-// putBackEdition moves a fixed book back to the edition it had.
-export async function putBackEdition(asin: string): Promise<void> {
-  await fetchOK(`/api/edition-fixes/${encodeURIComponent(asin)}/put-back`, { method: 'POST' })
+export async function removeFromHardcover(asin: string): Promise<void> {
+  await send('POST', `/api/review/${encodeURIComponent(asin)}/remove`)
 }

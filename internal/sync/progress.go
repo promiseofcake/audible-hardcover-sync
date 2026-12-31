@@ -75,14 +75,6 @@ func audioEditionFor(ctx context.Context, d Deps, item audible.LibraryItem, exis
 	if existing.StatusID != hardcover.StatusWantToRead || existing.Audiobook || !readsKnown || len(reads) > 0 {
 		return nil
 	}
-	// The audiobook edition linked to this ASIN, when the match found one,
-	// beats the book's default: it is the narrator and length listened to.
-	if rec, err := d.Store.Edition(item.ASIN); err == nil && rec != nil && rec.BookID == bookID && rec.ASINLinked && rec.Audiobook && rec.EditionID != nil {
-		if existing.EditionID != nil && *existing.EditionID == *rec.EditionID {
-			return nil
-		}
-		return rec.EditionID
-	}
 	editionID, err := d.Hardcover.FindAudioEdition(ctx, bookID)
 	if err != nil {
 		slog.Error("find hardcover audio edition", "asin", item.ASIN, "book_id", bookID, "error", err)

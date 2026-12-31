@@ -1,4 +1,4 @@
-import type { SearchResultItem, UnmatchedBook } from './types'
+import type { SearchResultItem } from './types'
 
 const normalize = (s: string) => s.trim().toLowerCase()
 // nameKey reduces a name to first + last word, so "Ben H. Winters" and
@@ -35,10 +35,4 @@ export function rankResults(
   scored.sort((a, b) => b.s - a.s || a.i - b.i)
   const confident = nameKeys(author).size > 0 ? 6 : 4
   return { ranked: scored.map((x) => x.r), bestFound: scored.length > 0 && scored[0].s >= confident }
-}
-
-// searchPrefill is the Audible title and author, which Hardcover's search
-// weighs together, so a common title by the right author ranks first.
-export function searchPrefill(book: Pick<UnmatchedBook, 'title' | 'author'>): string {
-  return [book.title, book.author].map((s) => s.trim()).filter(Boolean).join(' ')
 }

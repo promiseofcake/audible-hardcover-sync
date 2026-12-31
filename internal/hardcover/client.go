@@ -5,19 +5,13 @@ package hardcover
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
-	"os"
-	"slices"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/hashicorp/go-retryablehttp"
@@ -56,8 +50,7 @@ type Client struct {
 
 	limiter *limiter
 
-	userMu sync.Mutex // guards userID: the sync and the web UI share the client
-	userID int64      // resolved lazily via Me(), cached for UpsertUserBook
+	userID int64 // resolved lazily via Me(), cached for UpsertUserBook
 }
 
 // bearer returns token as an Authorization value. Hardcover's scoped tokens
@@ -77,34 +70,12 @@ func New(token string) *Client {
 	retryClient.RetryWaitMax = 30 * time.Second
 	retryClient.CheckRetry = retryPolicy
 	retryClient.Backoff = retryablehttp.DefaultBackoff // exponential, respects Retry-After on 429
-	// retryablehttp logs every request at [DEBUG] by default; keep that
-	// for LOG_LEVEL=debug only.
-	if !strings.EqualFold(os.Getenv("LOG_LEVEL"), "debug") {
-		retryClient.Logger = nil
-	}
-
-	lim := newLimiter(fallbackRequestGap)
-	// Every response, a retried 429 included, updates the pacing, so the
-	// requests after a retry wait for the bucket Hardcover reports.
-	retryClient.ResponseLogHook = func(_ retryablehttp.Logger, resp *http.Response) {
-		if !retriedStatus(resp.StatusCode) {
-			return // doCost observes final responses
-		}
-		var seq int64
-		if resp.Request != nil {
-			seq, _ = strconv.ParseInt(resp.Request.Header.Get(paceSeqHeader), 10, 64)
-		}
-		lim.observeSeq(resp.Header, time.Now(), seq)
-		if resp.StatusCode == http.StatusTooManyRequests {
-			slog.Warn("hardcover rate limit hit; backing off", "retry_after", resp.Header.Get("Retry-After"))
-		}
-	}
 
 	return &Client{
 		token:      bearer(token),
 		endpoint:   defaultEndpoint,
 		httpClient: retryClient.StandardClient(),
-		limiter:    lim,
+		limiter:    newLimiter(fallbackRequestGap),
 	}
 }
 
@@ -163,84 +134,25 @@ type gqlResponse struct {
 // pace blocks until the limiter allows the next request, or until ctx is
 // done. It fails fast with ErrDailyQuotaExhausted instead of waiting hours.
 func (c *Client) pace(ctx context.Context) error {
-	return c.paceCost(ctx, 1)
-}
-
-// paceCost is pace for a request that costs cost requests: Hardcover
-// charges one per top-level field.
-func (c *Client) paceCost(ctx context.Context, cost int) error {
-	seq, err := c.reserveCost(ctx, cost)
-	c.limiter.done(seq)
-	return err
-}
-
-// reserveCost waits for and claims a slot for a request costing cost, and
-// returns its sequence number; call limiter.done(seq) once it's answered.
-func (c *Client) reserveCost(ctx context.Context, cost int) (int64, error) {
-	var gap time.Duration
-	if isBackground(ctx) {
-		gap = backgroundGap
+	if err := c.limiter.dailyErr(time.Now()); err != nil {
+		return err
 	}
-	for {
-		if err := c.limiter.dailyErr(time.Now()); err != nil {
-			return 0, err
-		}
-		wait, seq := c.limiter.reserve(time.Now(), cost, gap)
-		if wait <= 0 {
-			return seq, nil
-		}
+	if wait := c.limiter.wait(time.Now()); wait > 0 {
 		timer := time.NewTimer(wait)
+		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return 0, ctx.Err()
+			return ctx.Err()
 		case <-timer.C:
 		}
 	}
-}
-
-// paceSeqHeader carries a request's reservation number to the response
-// hook, which observes retried responses.
-const paceSeqHeader = "X-Pace-Seq"
-
-// retriedStatus reports a response retryPolicy may retry, which the
-// response hook observes; doCost observes every other final response, so
-// each response is observed once.
-func retriedStatus(code int) bool {
-	return code == http.StatusTooManyRequests || (code >= 500 && code != http.StatusNotImplemented)
-}
-
-// backgroundGap is the least time between background requests (a
-// scheduled sync's lookups), per unit of cost: about 40 a minute, well
-// under the free tier's 60, so the sync doesn't run into 429s and leaves
-// room for the web UI.
-var backgroundGap = 1500 * time.Millisecond
-
-type backgroundKey struct{}
-
-// WithBackground marks ctx's requests as background work, which is paced
-// at backgroundGap instead of using Hardcover's burst.
-func WithBackground(ctx context.Context) context.Context {
-	return context.WithValue(ctx, backgroundKey{}, true)
-}
-
-func isBackground(ctx context.Context) bool {
-	b, _ := ctx.Value(backgroundKey{}).(bool)
-	return b
+	return nil
 }
 
 func (c *Client) do(ctx context.Context, query string, variables map[string]any, out any) error {
-	return c.doCost(ctx, 1, query, variables, out)
-}
-
-// doCost is do for a query with cost top-level fields, each of which
-// Hardcover counts as one request against the rate limit.
-func (c *Client) doCost(ctx context.Context, cost int, query string, variables map[string]any, out any) error {
-	seq, err := c.reserveCost(ctx, cost)
-	if err != nil {
+	if err := c.pace(ctx); err != nil {
 		return fmt.Errorf("wait for rate limit: %w", err)
 	}
-	defer c.limiter.done(seq)
 
 	body, err := json.Marshal(gqlRequest{Query: query, Variables: variables})
 	if err != nil {
@@ -253,7 +165,6 @@ func (c *Client) doCost(ctx context.Context, cost int, query string, variables m
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("authorization", c.token)
-	req.Header.Set(paceSeqHeader, strconv.FormatInt(seq, 10))
 	req.Header.Set("user-agent", "audible-hardcover-sync (github.com/kbuechl/audible-hardcover-sync)")
 	// Mark mutations so retryPolicy can avoid retrying non-idempotent
 	// operations on 429/5xx (the server may have already committed the
@@ -269,9 +180,7 @@ func (c *Client) doCost(ctx context.Context, cost int, query string, variables m
 		return fmt.Errorf("graphql request: %w", err)
 	}
 	defer resp.Body.Close()
-	if !retriedStatus(resp.StatusCode) {
-		c.limiter.observeSeq(resp.Header, time.Now(), seq)
-	}
+	c.limiter.observe(resp.Header, time.Now())
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -285,9 +194,6 @@ func (c *Client) doCost(ctx context.Context, cost int, query string, variables m
 	// into out, ensures a non-2xx response is never mistaken for success —
 	// which matters most for callers (like UpsertUserBook's mutations) that
 	// pass out == nil and would otherwise have no other failure signal.
-	if resp.StatusCode == http.StatusForbidden && bytes.Contains(respBody, []byte("insufficient_scope")) {
-		return fmt.Errorf("%w: %s", ErrInsufficientScope, missingScope(respBody))
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("graphql request failed: status %d: %s", resp.StatusCode, string(respBody))
 	}
@@ -307,18 +213,6 @@ func (c *Client) doCost(ctx context.Context, cost int, query string, variables m
 	return nil
 }
 
-// missingScope reads the scope Hardcover named in an insufficient_scope
-// answer, {"error":"insufficient_scope","scope":"write:catalog:append"}.
-func missingScope(body []byte) string {
-	var b struct {
-		Scope string `json:"scope"`
-	}
-	if json.Unmarshal(body, &b) == nil && b.Scope != "" {
-		return b.Scope
-	}
-	return "unknown scope"
-}
-
 func (c *Client) Me(ctx context.Context) (userID int64, username string, err error) {
 	var out struct {
 		Me []struct {
@@ -336,8 +230,6 @@ func (c *Client) Me(ctx context.Context) (userID int64, username string, err err
 }
 
 func (c *Client) userIDCached(ctx context.Context) (int64, error) {
-	c.userMu.Lock()
-	defer c.userMu.Unlock()
 	if c.userID != 0 {
 		return c.userID, nil
 	}
@@ -356,251 +248,89 @@ func (c *Client) userIDCached(ctx context.Context) (int64, error) {
 type BookMatch struct {
 	BookID    int64
 	EditionID *int64
-	// Audiobook reports that EditionID is an audiobook edition.
-	Audiobook bool
-	// ASINLinked reports that an audiobook edition on Hardcover carries the
-	// Audible ASIN, in its asin field or as an Audible link. When false the
-	// book matched another way, and Hardcover's Audible import can add or
-	// link the audiobook edition (see ImportAudible).
-	ASINLinked bool
-	// Slug is the book's page name on hardcover.app, "" when unknown.
-	Slug string
-	// Exact means an identifier (the ASIN, its Audible link or the ISBN)
-	// found the book; Score is the fuzzy match score otherwise.
-	Exact bool
-	Score float64
-	// EditionUnknown means looking up the edition failed, so EditionID and
-	// Audiobook say nothing; the match isn't recorded, and a later sync
-	// looks again.
-	EditionUnknown bool
-}
-
-// AudiblePlatformID is the Hardcover platform id for Audible, used by
-// book_mappings and by upsert_book's Audible import.
-const AudiblePlatformID = 32
-
-// audibleRegion is the marketplace suffix Hardcover adds to Audible
-// external ids ("B0XXXXXXXX:us"). Only audible.com is supported.
-const audibleRegion = "us"
-
-// AudibleExternalID is the Hardcover book_mappings external_id for an
-// Audible ASIN on the US marketplace.
-func AudibleExternalID(asin string) string {
-	return asin + ":" + audibleRegion
-}
-
-type defaultEditionsJSON struct {
-	Slug                     string `json:"slug"`
-	DefaultAudioEditionID    *int64 `json:"default_audio_edition_id"`
-	DefaultEbookEditionID    *int64 `json:"default_ebook_edition_id"`
-	DefaultPhysicalEditionID *int64 `json:"default_physical_edition_id"`
-}
-
-type matchedEditionJSON struct {
-	ID              int64                `json:"id"`
-	BookID          int64                `json:"book_id"`
-	ASIN            *string              `json:"asin"`
-	ReadingFormatID *int                 `json:"reading_format_id"`
-	Book            *defaultEditionsJSON `json:"book"`
-}
-
-func (e matchedEditionJSON) audiobook() bool {
-	return e.ReadingFormatID != nil && *e.ReadingFormatID == readingFormatAudio
-}
-
-type mappingJSON struct {
-	BookID  int64                `json:"book_id"`
-	Book    *defaultEditionsJSON `json:"book"`
-	Edition *matchedEditionJSON  `json:"edition"`
-}
-
-const matchedEditionFields = `id book_id asin reading_format_id
-	book { ` + defaultEditionsFields + ` }`
-
-const defaultEditionsFields = `slug default_audio_edition_id default_ebook_edition_id default_physical_edition_id`
-
-// match is the BookMatch for bookID from the book's curated defaults.
-func (d defaultEditionsJSON) match(bookID int64) BookMatch {
-	return BookMatch{
-		BookID:    bookID,
-		EditionID: pickEditionID(d.DefaultAudioEditionID, d.DefaultEbookEditionID, d.DefaultPhysicalEditionID),
-		Audiobook: d.DefaultAudioEditionID != nil,
-		Slug:      d.Slug,
-	}
 }
 
 // FindBookByISBN resolves a Hardcover book_id and the best edition_id
-// from an exact ISBN-10, ISBN-13, or Audible ASIN match. The ASIN is
-// looked up both in editions.asin and in Hardcover's Audible links
-// (book_mappings), where most audiobook ASINs live.
-//
-// An audiobook edition that carries the identifier wins: its own id is
-// used, not the book's default, so a book with several audiobook editions
-// (another narrator, abridged, another region) keeps the one the user
-// listens to. Otherwise the edition comes from the book's curated defaults:
-// default_audio_edition_id, then default_ebook_edition_id, then
-// default_physical_edition_id. This is one GraphQL round trip.
+// from an exact ISBN-10, ISBN-13, or Audible ASIN match against the
+// editions table. The edition_id is selected from the book's
+// default_audio_edition_id (Hardcover's own curated audio edition),
+// falling back to default_ebook_edition_id, then
+// default_physical_edition_id. This is a single GraphQL round trip —
+// the book lookup and edition selection happen in one query.
 func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMatch, bool, error) {
 	var out struct {
-		ByASIN   []matchedEditionJSON `json:"by_asin"`
-		ByISBN   []matchedEditionJSON `json:"by_isbn"`
-		Mappings []mappingJSON        `json:"book_mappings"`
+		Editions []struct {
+			BookID int64 `json:"book_id"`
+			Book   struct {
+				DefaultAudioEditionID    *int64 `json:"default_audio_edition_id"`
+				DefaultEbookEditionID    *int64 `json:"default_ebook_edition_id"`
+				DefaultPhysicalEditionID *int64 `json:"default_physical_edition_id"`
+			} `json:"book"`
+		} `json:"editions"`
 	}
-	// Only query the identifiers we have: most Audible items carry an ASIN
-	// but no ISBN, and an empty-string filter must never match. The ASIN
-	// and ISBN editions are separate fields, so a crowd of ISBN editions
-	// can't push an exact ASIN edition past the limit.
-	var params, fields []string
+	// Only filter on the identifiers we have: most Audible items carry an
+	// ASIN but no ISBN, and an empty-string filter must never match.
+	var params, filters []string
 	vars := map[string]any{}
 	if isbn != "" {
 		params = append(params, "$isbn: String!")
-		fields = append(fields, `by_isbn: editions(where: {_or: [{isbn_13: {_eq: $isbn}}, {isbn_10: {_eq: $isbn}}]}, order_by: {id: asc}, limit: 10) { `+matchedEditionFields+` }`)
+		filters = append(filters, "{isbn_13: {_eq: $isbn}}", "{isbn_10: {_eq: $isbn}}")
 		vars["isbn"] = isbn
 	}
 	if asin != "" {
-		params = append(params, "$asin: String!", "$asinIDs: [String!]!", "$platform: Int!")
-		fields = append(fields,
-			`by_asin: editions(where: {asin: {_eq: $asin}}, order_by: {id: asc}, limit: 10) { `+matchedEditionFields+` }`,
-			`book_mappings(where: {platform_id: {_eq: $platform}, external_id: {_in: $asinIDs}}, order_by: {id: asc}, limit: 10) {
-			book_id
-			book { `+defaultEditionsFields+` }
-			edition { `+matchedEditionFields+` }
-		}`)
+		params = append(params, "$asin: String!")
+		filters = append(filters, "{asin: {_eq: $asin}}")
 		vars["asin"] = asin
-		vars["asinIDs"] = []string{AudibleExternalID(asin), asin}
-		vars["platform"] = AudiblePlatformID
 	}
-	if len(fields) == 0 {
+	if len(filters) == 0 {
 		return BookMatch{}, false, nil
 	}
 	query := `query FindByISBNOrASIN(` + strings.Join(params, ", ") + `) {
-		` + strings.Join(fields, "\n\t\t") + `
+		editions(where: {_or: [` + strings.Join(filters, ", ") + `]}, limit: 1) {
+			book_id
+			book {
+				default_audio_edition_id
+				default_ebook_edition_id
+				default_physical_edition_id
+			}
+		}
 	}`
-	// Hardcover charges one request per top-level field.
-	if err := c.doCost(ctx, len(fields), query, vars, &out); err != nil {
+	if err := c.do(ctx, query, vars, &out); err != nil {
 		return BookMatch{}, false, err
 	}
-
-	editions := append(out.ByASIN, out.ByISBN...)
-	best, ok := bestIdentifierMatch(out.Mappings, editions, asin)
-	best.Exact = ok
-	return best, ok, nil
-}
-
-// identifierRank orders exact-identifier candidates, strongest first.
-type identifierRank int
-
-const (
-	rankAudibleLinkedAudiobook identifierRank = iota + 1 // Audible link to an audiobook edition
-	rankASINAudiobook                                    // audiobook edition whose asin is the ASIN
-	rankAudibleLinkedBook                                // Audible link to the book, or to another format
-	rankISBNAudiobook                                    // audiobook edition with the ISBN
-	rankOther                                            // any other edition with the ISBN or ASIN
-)
-
-type identifierCandidate struct {
-	rank    identifierRank
-	bookID  int64
-	edition *matchedEditionJSON // the audiobook edition to use, for the audiobook ranks
-	book    *defaultEditionsJSON
-}
-
-func (c identifierCandidate) editionID() int64 {
-	if c.edition != nil {
-		return c.edition.ID
+	if len(out.Editions) == 0 {
+		return BookMatch{}, false, nil
 	}
-	return 0
-}
-
-func (c identifierCandidate) match() BookMatch {
-	if c.edition != nil {
-		id := c.edition.ID
-		m := BookMatch{BookID: c.bookID, EditionID: &id, Audiobook: true,
-			ASINLinked: c.rank == rankAudibleLinkedAudiobook || c.rank == rankASINAudiobook}
-		if c.edition.Book != nil {
-			m.Slug = c.edition.Book.Slug
-		}
-		return m
-	}
-	var d defaultEditionsJSON
-	if c.book != nil {
-		d = *c.book
-	}
-	return d.match(c.bookID)
-}
-
-// bestIdentifierMatch picks the strongest candidate (see identifierRank),
-// whatever order Hardcover returned them in. When the strongest candidates
-// point at different books, the identifiers disagree, so nothing is
-// matched exactly and the book goes to the fuzzy and manual paths.
-func bestIdentifierMatch(mappings []mappingJSON, editions []matchedEditionJSON, asin string) (BookMatch, bool) {
-	var cands []identifierCandidate
-	for _, m := range mappings {
-		switch {
-		case m.Edition != nil && m.Edition.audiobook():
-			cands = append(cands, identifierCandidate{rank: rankAudibleLinkedAudiobook, bookID: m.Edition.BookID, edition: m.Edition})
-		case m.Edition != nil:
-			cands = append(cands, identifierCandidate{rank: rankAudibleLinkedBook, bookID: m.Edition.BookID, book: m.Edition.Book})
-		case m.BookID != 0:
-			cands = append(cands, identifierCandidate{rank: rankAudibleLinkedBook, bookID: m.BookID, book: m.Book})
-		}
-	}
-	for i := range editions {
-		e := &editions[i]
-		asinMatch := asin != "" && e.ASIN != nil && strings.EqualFold(*e.ASIN, asin)
-		switch {
-		case e.audiobook() && asinMatch:
-			cands = append(cands, identifierCandidate{rank: rankASINAudiobook, bookID: e.BookID, edition: e})
-		case e.audiobook():
-			cands = append(cands, identifierCandidate{rank: rankISBNAudiobook, bookID: e.BookID, edition: e})
-		default:
-			cands = append(cands, identifierCandidate{rank: rankOther, bookID: e.BookID, book: e.Book})
-		}
-	}
-	if len(cands) == 0 {
-		return BookMatch{}, false
-	}
-	// Strongest rank first; within a rank, the lowest edition id, so equal
-	// candidates on one book always pick the same edition.
-	slices.SortStableFunc(cands, func(a, b identifierCandidate) int {
-		if a.rank != b.rank {
-			return int(a.rank) - int(b.rank)
-		}
-		return cmp.Compare(a.editionID(), b.editionID())
-	})
-	top := cands[0]
-	for _, c := range cands[1:] {
-		if c.rank != top.rank {
-			break
-		}
-		if c.bookID != top.bookID {
-			slog.Warn("hardcover identifiers point at different books; not matching exactly",
-				"asin", asin, "book_id", top.bookID, "other_book_id", c.bookID)
-			return BookMatch{}, false
-		}
-	}
-	return top.match(), true
+	ed := pickEditionID(out.Editions[0].Book.DefaultAudioEditionID, out.Editions[0].Book.DefaultEbookEditionID, out.Editions[0].Book.DefaultPhysicalEditionID)
+	return BookMatch{BookID: out.Editions[0].BookID, EditionID: ed}, true, nil
 }
 
 // FindDefaultEdition finds the best edition for a given book_id, using
 // Hardcover's own curated default edition fields. Preference order:
-// audio → ebook → physical. This is a single GraphQL round trip. The
-// match has a nil EditionID if the book has no default editions set, and
-// a zero BookID if the book doesn't exist.
-func (c *Client) FindDefaultEdition(ctx context.Context, bookID int64) (BookMatch, error) {
+// audio → ebook → physical. This is a single GraphQL round trip.
+// Returns nil if the book has no default editions set.
+func (c *Client) FindDefaultEdition(ctx context.Context, bookID int64) (*int64, error) {
 	var out struct {
-		Books []defaultEditionsJSON `json:"books"`
+		Books []struct {
+			DefaultAudioEditionID    *int64 `json:"default_audio_edition_id"`
+			DefaultEbookEditionID    *int64 `json:"default_ebook_edition_id"`
+			DefaultPhysicalEditionID *int64 `json:"default_physical_edition_id"`
+		} `json:"books"`
 	}
 	query := `query FindDefaultEditions($bookID: Int!) {
-		books(where: {id: {_eq: $bookID}}, limit: 1) { ` + defaultEditionsFields + ` }
+		books(where: {id: {_eq: $bookID}}, limit: 1) {
+			default_audio_edition_id
+			default_ebook_edition_id
+			default_physical_edition_id
+		}
 	}`
 	if err := c.do(ctx, query, map[string]any{"bookID": bookID}, &out); err != nil {
-		return BookMatch{}, fmt.Errorf("find default editions: %w", err)
+		return nil, fmt.Errorf("find default editions: %w", err)
 	}
 	if len(out.Books) == 0 {
-		return BookMatch{}, nil
+		return nil, nil
 	}
-	return out.Books[0].match(bookID), nil
+	return pickEditionID(out.Books[0].DefaultAudioEditionID, out.Books[0].DefaultEbookEditionID, out.Books[0].DefaultPhysicalEditionID), nil
 }
 
 // FindAudioEdition returns the book's default audiobook edition, nil when

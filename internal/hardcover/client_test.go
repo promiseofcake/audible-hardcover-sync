@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	gosync "sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,7 +31,6 @@ func newTestServer(t *testing.T, handler func(query string, vars map[string]any)
 			t.Fatalf("decode request body: %v", err)
 		}
 		data, err := handler(req.Query, req.Variables)
-		data = splitIdentifierEditions(req.Query, data)
 		if err != nil {
 			json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": err.Error()}}})
 			return
@@ -75,9 +73,6 @@ func TestClient_FindBookByISBN_Found(t *testing.T) {
 	}
 	if !found || match.BookID != 777 {
 		t.Errorf("FindBookByISBN() = (%+v, %v), want BookID 777", match, found)
-	}
-	if !match.Exact {
-		t.Errorf("FindBookByISBN() Exact = false, want true for an identifier match")
 	}
 	if match.EditionID == nil || *match.EditionID != 999 {
 		t.Errorf("FindBookByISBN() EditionID = %v, want 999 (book.default_audio_edition_id)", match.EditionID)
@@ -866,9 +861,9 @@ func TestClient_FindBookByISBN_OnlyQueriesProvidedIDs(t *testing.T) {
 		name, isbn, asin string
 		wantVars         []string
 	}{
-		{name: "asin only", asin: "B08GB58KD5", wantVars: []string{"asin", "asinIDs", "platform"}},
+		{name: "asin only", asin: "B08GB58KD5", wantVars: []string{"asin"}},
 		{name: "isbn only", isbn: "9780593135204", wantVars: []string{"isbn"}},
-		{name: "both", isbn: "9780593135204", asin: "B08GB58KD5", wantVars: []string{"asin", "asinIDs", "isbn", "platform"}},
+		{name: "both", isbn: "9780593135204", asin: "B08GB58KD5", wantVars: []string{"asin", "isbn"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -915,264 +910,4 @@ func TestNew_BearerToken(t *testing.T) {
 			t.Errorf("New(%q).token = %q, want %q", in, got, "Bearer abc")
 		}
 	}
-}
-
-func TestClient_FindBookByISBN_PrefersAudibleLinkedEdition(t *testing.T) {
-	// The ASIN is only on an Audible link to an audiobook edition that isn't
-	// the book's default: that edition is used, not the default.
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		if !strings.Contains(query, "book_mappings") {
-			t.Errorf("query doesn't check Audible links: %s", query)
-		}
-		ids, _ := vars["asinIDs"].([]any)
-		if len(ids) == 0 || ids[0] != "B08GB58KD5:us" {
-			t.Errorf("asinIDs = %v, want B08GB58KD5:us first", vars["asinIDs"])
-		}
-		if vars["platform"] != float64(AudiblePlatformID) {
-			t.Errorf("platform = %v, want %d", vars["platform"], AudiblePlatformID)
-		}
-		return map[string]any{
-			"editions": []map[string]any{},
-			"book_mappings": []map[string]any{{"book_id": 10, "edition": map[string]any{
-				"id": 55, "book_id": 10, "reading_format_id": 2,
-				"book": map[string]any{"default_audio_edition_id": 54},
-			}}},
-		}, nil
-	})
-	m, found, err := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
-	if err != nil || !found {
-		t.Fatalf("FindBookByISBN() = %+v, %v, %v", m, found, err)
-	}
-	if m.BookID != 10 || m.EditionID == nil || *m.EditionID != 55 || !m.Audiobook || !m.ASINLinked {
-		t.Errorf("FindBookByISBN() = %+v (edition %v), want book 10, linked audiobook edition 55", m, m.EditionID)
-	}
-}
-
-func TestClient_FindBookByISBN_ISBNOnPrintEdition(t *testing.T) {
-	// An ISBN match on a print edition falls back to the book's defaults,
-	// and isn't ASIN-linked, so the sync can offer an Audible import.
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		return map[string]any{"editions": []map[string]any{{
-			"id": 1, "book_id": 10, "reading_format_id": 1,
-			"book": map[string]any{"default_physical_edition_id": 1},
-		}}}, nil
-	})
-	m, found, err := c.FindBookByISBN(context.Background(), "9780593135204", "")
-	if err != nil || !found {
-		t.Fatalf("FindBookByISBN() = %+v, %v, %v", m, found, err)
-	}
-	if m.BookID != 10 || m.EditionID == nil || *m.EditionID != 1 || m.Audiobook || m.ASINLinked {
-		t.Errorf("FindBookByISBN() = %+v, want book 10, print edition 1, not audiobook", m)
-	}
-}
-
-func TestClient_FindBookByISBN_EditionASINCountsAsLinked(t *testing.T) {
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		return map[string]any{
-			"editions":      []map[string]any{{"id": 7, "book_id": 3, "asin": "b08gb58kd5", "reading_format_id": 2}},
-			"book_mappings": []map[string]any{},
-		}, nil
-	})
-	m, _, err := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !m.ASINLinked || !m.Audiobook || *m.EditionID != 7 {
-		t.Errorf("FindBookByISBN() = %+v, want linked audiobook edition 7", m)
-	}
-}
-
-func TestClient_FindBookByISBN_BookLevelAudibleLink(t *testing.T) {
-	// An Audible link with no edition still finds the book.
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		return map[string]any{
-			"editions": []map[string]any{},
-			"book_mappings": []map[string]any{{"book_id": 10, "book": map[string]any{
-				"slug": "dune", "default_ebook_edition_id": 3,
-			}}},
-		}, nil
-	})
-	m, found, err := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
-	if err != nil || !found {
-		t.Fatalf("FindBookByISBN() = %+v, %v, %v", m, found, err)
-	}
-	if m.BookID != 10 || m.EditionID == nil || *m.EditionID != 3 || m.Audiobook || m.ASINLinked || m.Slug != "dune" {
-		t.Errorf("FindBookByISBN() = %+v, want book 10 with its ebook default, not linked", m)
-	}
-}
-
-func TestClient_FindBookByISBN_ASINEditionBeatsISBNEditionInEitherOrder(t *testing.T) {
-	isbnAudio := map[string]any{"id": 1, "book_id": 10, "asin": nil, "reading_format_id": 2}
-	asinAudio := map[string]any{"id": 2, "book_id": 10, "asin": "B08GB58KD5", "reading_format_id": 2}
-	for name, eds := range map[string][]map[string]any{
-		"isbn first": {isbnAudio, asinAudio},
-		"asin first": {asinAudio, isbnAudio},
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, c := newTestServer(t, func(string, map[string]any) (any, error) {
-				return map[string]any{"editions": eds, "book_mappings": []any{}}, nil
-			})
-			m, _, err := c.FindBookByISBN(context.Background(), "9780593135204", "B08GB58KD5")
-			if err != nil || m.EditionID == nil || *m.EditionID != 2 || !m.ASINLinked {
-				t.Errorf("FindBookByISBN() = %+v, %v; want the ASIN edition 2, linked", m, err)
-			}
-		})
-	}
-}
-
-func TestClient_FindBookByISBN_AudibleLinkBeatsEditionASIN(t *testing.T) {
-	_, c := newTestServer(t, func(string, map[string]any) (any, error) {
-		return map[string]any{
-			"editions":      []map[string]any{{"id": 2, "book_id": 10, "asin": "B08GB58KD5", "reading_format_id": 2}},
-			"book_mappings": []map[string]any{{"book_id": 10, "edition": map[string]any{"id": 3, "book_id": 10, "reading_format_id": 2}}},
-		}, nil
-	})
-	m, _, _ := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
-	if m.EditionID == nil || *m.EditionID != 3 {
-		t.Errorf("FindBookByISBN() edition = %v, want 3 from the Audible link", m.EditionID)
-	}
-}
-
-func TestClient_FindBookByISBN_ISBNAudiobookBeatsBookDefaults(t *testing.T) {
-	_, c := newTestServer(t, func(string, map[string]any) (any, error) {
-		return map[string]any{"editions": []map[string]any{
-			{"id": 1, "book_id": 10, "reading_format_id": 1, "book": map[string]any{"default_physical_edition_id": 1}},
-			{"id": 4, "book_id": 10, "reading_format_id": 2},
-		}}, nil
-	})
-	m, _, _ := c.FindBookByISBN(context.Background(), "9780593135204", "")
-	if m.EditionID == nil || *m.EditionID != 4 || m.ASINLinked {
-		t.Errorf("FindBookByISBN() = %+v, want ISBN audiobook 4, not ASIN-linked", m)
-	}
-}
-
-func TestClient_FindBookByISBN_ConflictingLinksMatchNothing(t *testing.T) {
-	_, c := newTestServer(t, func(string, map[string]any) (any, error) {
-		return map[string]any{"editions": []any{}, "book_mappings": []map[string]any{
-			{"book_id": 10, "edition": map[string]any{"id": 3, "book_id": 10, "reading_format_id": 2}},
-			{"book_id": 11, "edition": map[string]any{"id": 5, "book_id": 11, "reading_format_id": 2}},
-		}}, nil
-	})
-	if m, found, err := c.FindBookByISBN(context.Background(), "", "B08GB58KD5"); err != nil || found {
-		t.Errorf("FindBookByISBN() = %+v, %v, %v; want no exact match when links disagree", m, found, err)
-	}
-}
-
-func TestClient_FindBookByISBN_PacesForItsTwoFields(t *testing.T) {
-	// One request left in the bucket: the two-field ASIN lookup waits for
-	// a refill instead of drawing a 429.
-	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		w.Header().Set("RateLimit-Policy", `"Free (JWT)";q=600;w=60;burst=5`)
-		w.Header().Set("RateLimit", `"Free (JWT)";r=1;t=0`)
-		w.Write([]byte(`{"data":{"editions":[],"book_mappings":[]}}`))
-	}))
-	t.Cleanup(srv.Close)
-	c := New("test-token")
-	c.endpoint = srv.URL
-	c.httpClient = srv.Client()
-	c.limiter = newLimiter(0)
-
-	c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
-	start := time.Now()
-	c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
-	if waited := time.Since(start); waited < 80*time.Millisecond {
-		t.Errorf("second lookup waited %v, want about one refill (100ms)", waited)
-	}
-	if calls != 2 {
-		t.Errorf("calls = %d", calls)
-	}
-}
-
-// splitIdentifierEditions lets a test answer the identifier lookup with
-// one "editions" list: it serves that list as both the ASIN and the ISBN
-// field the query asks for. Duplicates on one book rank the same.
-func splitIdentifierEditions(query string, data any) any {
-	m, ok := data.(map[string]any)
-	if !ok || !strings.Contains(query, "FindByISBNOrASIN") {
-		return data
-	}
-	eds, ok := m["editions"]
-	if !ok {
-		return data
-	}
-	out := map[string]any{}
-	for k, v := range m {
-		if k != "editions" {
-			out[k] = v
-		}
-	}
-	if strings.Contains(query, "by_asin:") {
-		out["by_asin"] = eds
-	}
-	if strings.Contains(query, "by_isbn:") {
-		out["by_isbn"] = eds
-	}
-	return out
-}
-
-func TestClient_FindBookByISBN_ASINEditionIsntCrowdedOutByISBNEditions(t *testing.T) {
-	// The ASIN and ISBN editions come back in separate fields, so ten ISBN
-	// editions can't push the exact ASIN audiobook past a shared limit.
-	var gotQuery string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Query string `json:"query"`
-		}
-		json.NewDecoder(r.Body).Decode(&req)
-		gotQuery = req.Query
-		isbnEds := []map[string]any{}
-		for i := 0; i < 10; i++ {
-			isbnEds = append(isbnEds, map[string]any{"id": 100 + i, "book_id": 50, "reading_format_id": 1})
-		}
-		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-			"by_isbn":       isbnEds,
-			"by_asin":       []map[string]any{{"id": 9, "book_id": 50, "asin": "B08GB58KD5", "reading_format_id": 2}},
-			"book_mappings": []map[string]any{},
-		}})
-	}))
-	t.Cleanup(srv.Close)
-	c := New("t")
-	c.endpoint, c.httpClient, c.limiter = srv.URL, srv.Client(), newLimiter(0)
-	m, ok, err := c.FindBookByISBN(context.Background(), "9780000000001", "B08GB58KD5")
-	if err != nil || !ok || m.EditionID == nil || *m.EditionID != 9 || !m.ASINLinked {
-		t.Fatalf("FindBookByISBN() = %+v, %v, %v; want the ASIN audiobook 9", m, ok, err)
-	}
-	if !strings.Contains(gotQuery, "by_asin:") || !strings.Contains(gotQuery, "by_isbn:") {
-		t.Errorf("query = %s, want separate ASIN and ISBN fields", gotQuery)
-	}
-}
-
-func TestClient_FindBookByISBN_EqualEditionsPickTheLowestID(t *testing.T) {
-	for _, order := range [][]int{{31, 12}, {12, 31}} {
-		_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-			eds := []map[string]any{}
-			for _, id := range order {
-				eds = append(eds, map[string]any{"id": id, "book_id": 5, "asin": "B08GB58KD5", "reading_format_id": 2})
-			}
-			return map[string]any{"editions": eds, "book_mappings": []map[string]any{}}, nil
-		})
-		m, ok, _ := c.FindBookByISBN(context.Background(), "", "B08GB58KD5")
-		if !ok || m.EditionID == nil || *m.EditionID != 12 {
-			t.Errorf("order %v: edition = %v, want 12", order, m.EditionID)
-		}
-	}
-}
-
-func TestClient_UserIDCachedIsSafeConcurrently(t *testing.T) {
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		return map[string]any{"me": []map[string]any{{"id": 42, "username": "reader"}}}, nil
-	})
-	var wg gosync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if id, err := c.userIDCached(context.Background()); err != nil || id != 42 {
-				t.Errorf("userIDCached() = %d, %v", id, err)
-			}
-		}()
-	}
-	wg.Wait()
 }
