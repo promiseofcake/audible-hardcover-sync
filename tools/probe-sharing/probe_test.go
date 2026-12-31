@@ -98,6 +98,30 @@ func TestRun_FindsSeparatingField(t *testing.T) {
 	}
 }
 
+func TestRun_PicksBooksByTitle(t *testing.T) {
+	var out strings.Builder
+	p := &prober{src: &fakeAudible{}, out: &out}
+	opt, err := parseFlags([]string{"-titles", "SECRET TITLE 0, title 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.run(context.Background(), opt); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, want := range []string{`"secret title 0": 1 books`, "kids.is_shared = true: 2 of 2 given books, 0 of 4 others"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestNormTitle_FoldsCurlyApostrophe(t *testing.T) {
+	if !strings.Contains(normTitle("Karen\u2019s Witch"), "karen's") {
+		t.Error("curly apostrophe not folded")
+	}
+}
+
 func TestRank(t *testing.T) {
 	shared := []map[string][]string{
 		{"kids.is_shared": {"true"}, "origin.origin_type": {"Purchase"}},

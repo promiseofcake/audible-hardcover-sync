@@ -7,6 +7,7 @@
 // credentials file. Its report leaves out titles, URLs, IDs and dates.
 //
 //	DATA_DIR=/path/to/data CREDENTIALS_KEY=... go run ./tools/probe-sharing -asins B0XXXXXXX1,B0XXXXXXX2
+//	DATA_DIR=/path/to/data go run ./tools/probe-sharing -titles "piggle,karen's"
 package main
 
 import (

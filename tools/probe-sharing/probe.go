@@ -42,16 +42,29 @@ var guessedGroups = []string{
 }
 
 type options struct {
-	asins []string // books the user shared with a kids profile
+	asins  []string // books the user shared with a kids profile
+	titles []string // or title words that pick them, lower case
+}
+
+// normTitle lower-cases s and folds curly apostrophes, so "Karen's" on
+// the command line matches "Karen’s" from Audible.
+func normTitle(s string) string {
+	return strings.ToLower(strings.NewReplacer("\u2019", "'", "\u2018", "'").Replace(s))
 }
 
 func parseFlags(args []string) (options, error) {
 	fs := flag.NewFlagSet("probe-sharing", flag.ContinueOnError)
 	asins := fs.String("asins", "", "comma-separated ASINs you shared with a kids profile (from each book's audible.com address)")
+	titles := fs.String("titles", "", "comma-separated title words that pick books you shared with a kids profile (matched case-insensitively, never printed)")
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
 	}
 	var opt options
+	for _, t := range strings.Split(*titles, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			opt.titles = append(opt.titles, normTitle(t))
+		}
+	}
 	for _, a := range strings.Split(*asins, ",") {
 		if a = strings.TrimSpace(a); a != "" {
 			if !regexp.MustCompile(`^[A-Za-z0-9]{1,32}$`).MatchString(a) {
@@ -113,10 +126,26 @@ func (p *prober) run(ctx context.Context, opt options) error {
 	}
 	writeFieldSummary(p.out, flat)
 
-	if len(opt.asins) > 0 {
-		writeDiff(p.out, flat, opt.asins)
+	asins := append([]string(nil), opt.asins...)
+	if len(opt.titles) > 0 {
+		fmt.Fprintln(p.out, "\n== Books picked by title words")
+		for _, t := range opt.titles {
+			n := 0
+			for _, it := range items {
+				title, _ := it["title"].(string)
+				asin, _ := it["asin"].(string)
+				if asin != "" && strings.Contains(normTitle(title), t) {
+					asins = append(asins, strings.ToUpper(asin))
+					n++
+				}
+			}
+			fmt.Fprintf(p.out, "%q: %d books\n", t, n)
+		}
+	}
+	if len(asins) > 0 {
+		writeDiff(p.out, flat, dedupe(asins))
 	} else {
-		fmt.Fprintln(p.out, "\nNo -asins given: run again with a few books you shared with a kids profile to see what sets them apart.")
+		fmt.Fprintln(p.out, "\nNo -asins or -titles given: run again with a few books you shared with a kids profile to see what sets them apart.")
 	}
 
 	p.otherEndpoints(ctx)
@@ -446,6 +475,18 @@ func rank(shared, other []map[string][]string, paths []string) []candidate {
 		}
 		return out[i].path < out[j].path
 	})
+	return out
+}
+
+func dedupe(xs []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, x := range xs {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
 	return out
 }
 
