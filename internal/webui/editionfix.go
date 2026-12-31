@@ -383,7 +383,7 @@ func (s *Server) runNextEditionFix(ctx context.Context) bool {
 		}
 		release, busy := s.claimBook(asin, "edition")
 		if busy != "" {
-			out = s.stopped(*cur, "Left alone while the book was being changed: try again")
+			out = s.stopped(*cur, "Skipped: the book was busy. Try again.")
 			return nil
 		}
 		defer release()
@@ -429,7 +429,7 @@ type fixOutcome struct {
 }
 
 func waitForDB(err error) fixOutcome {
-	return fixOutcome{retryLater: true, message: fmt.Sprintf("Waiting to try again: couldn't read or save this book's details here (%v)", err)}
+	return fixOutcome{retryLater: true, message: fmt.Sprintf("Waiting to retry (database error: %v)", err)}
 }
 
 // stopped ends a run that couldn't go on. A fix that hadn't written
@@ -458,9 +458,9 @@ func (s *Server) moveEdition(ctx context.Context, f state.EditionFix) fixOutcome
 	started := f.Phase == state.PhaseMoving
 	if rb != nil && rb.Decision == state.DecisionNotWanted {
 		if !started {
-			return fixOutcome{status: state.FixSkipped, message: "Left alone: the book is marked Not wanted"}
+			return fixOutcome{status: state.FixSkipped, message: "Skipped: marked Not wanted"}
 		}
-		return s.stopped(f, "Stopped part way: the book is now marked Not wanted. Put back undoes what moved.")
+		return s.stopped(f, "Stopped: marked Not wanted")
 	}
 	if !started {
 		// The target must still be the audiobook edition linked to the
@@ -470,10 +470,10 @@ func (s *Server) moveEdition(ctx context.Context, f state.EditionFix) fixOutcome
 			return waitForDB(err)
 		}
 		if rec == nil || !rec.Audiobook || !rec.ASINLinked || rec.EditionID == nil || *rec.EditionID != f.ToEditionID {
-			return fixOutcome{status: state.FixSkipped, message: "Left alone: its linked audiobook edition changed since you looked"}
+			return fixOutcome{status: state.FixSkipped, message: "Skipped: its audiobook edition changed"}
 		}
 		if f.FromEditionID == nil {
-			return fixOutcome{status: state.FixSkipped, message: "Left alone: it had no edition, so it couldn't be put back"}
+			return fixOutcome{status: state.FixSkipped, message: "Skipped: no edition set"}
 		}
 	}
 	fx, err := s.fixer()
@@ -483,18 +483,18 @@ func (s *Server) moveEdition(ctx context.Context, f state.EditionFix) fixOutcome
 	ed, reads, found, err := fx.EntryEditions(ctx, f.UserBookID)
 	switch {
 	case err != nil:
-		return s.stopped(f, fmt.Sprintf("Couldn't read the book from Hardcover: %v", err))
+		return s.stopped(f, fmt.Sprintf("Couldn't reach Hardcover (%v)", err))
 	case !found && !started:
-		return fixOutcome{status: state.FixSkipped, message: "Left alone: the book isn't on your Hardcover shelf any more"}
+		return fixOutcome{status: state.FixSkipped, message: "Skipped: not on your shelf"}
 	case !found:
-		return fixOutcome{status: state.FixSkipped, message: "The book left your Hardcover shelf part way through, so there's nothing more to move", moved: f.MovedReadIDs}
+		return fixOutcome{status: state.FixSkipped, message: "Stopped: no longer on your shelf", moved: f.MovedReadIDs}
 	}
 	if !started {
 		switch {
 		case ed != nil && *ed == f.ToEditionID:
-			return fixOutcome{status: state.FixSkipped, message: "Left alone: it was already on the audiobook edition, so there's nothing to put back"}
+			return fixOutcome{status: state.FixSkipped, message: "Skipped: already on the audiobook edition"}
 		case !sameEdition(ed, f.FromEditionID):
-			return fixOutcome{status: state.FixSkipped, message: "Left alone: its edition changed on Hardcover since you looked"}
+			return fixOutcome{status: state.FixSkipped, message: "Skipped: its edition changed on Hardcover"}
 		}
 		var plan []int64
 		for _, r := range reads {
@@ -515,7 +515,7 @@ func (s *Server) moveEdition(ctx context.Context, f state.EditionFix) fixOutcome
 	case sameEdition(ed, f.FromEditionID) && len(f.MovedReadIDs) > 0:
 		// Reads only move once the entry has, so the entry was moved and
 		// then put back on its old edition, by the user: leave it there.
-		return s.stopped(f, "Its edition was changed back on Hardcover after the move began, so it was left there. Put back returns the reads that moved.")
+		return s.stopped(f, "Stopped: its edition was changed on Hardcover")
 	case sameEdition(ed, f.FromEditionID):
 		if err := fx.SetEntryEdition(ctx, f.UserBookID, f.ToEditionID); err != nil {
 			// An error doesn't prove the write didn't land: look again.
@@ -526,18 +526,18 @@ func (s *Server) moveEdition(ctx context.Context, f state.EditionFix) fixOutcome
 			case err2 == nil && found2 && sameEdition(ed2, f.FromEditionID) && len(f.MovedReadIDs) == 0:
 				// Nothing changed: the fix can start over cleanly.
 				if rerr := s.store.ResetEditionFixMove(f.ASIN); rerr != nil {
-					return s.stopped(f, fmt.Sprintf("Hardcover didn't change the edition: %v", err))
+					return s.stopped(f, fmt.Sprintf("Hardcover didn't move it (%v)", err))
 				}
-				return fixOutcome{status: state.FixFailed, message: fmt.Sprintf("Hardcover didn't change the edition: %v", err)}
+				return fixOutcome{status: state.FixFailed, message: fmt.Sprintf("Hardcover didn't move it (%v)", err)}
 			default:
-				return s.stopped(f, fmt.Sprintf("Hardcover may not have changed the edition (%v). Retry checks again.", err))
+				return s.stopped(f, fmt.Sprintf("Not sure Hardcover moved it (%v). Retry to check.", err))
 			}
 		}
 	default:
 		if len(f.MovedReadIDs) == 0 {
-			return fixOutcome{status: state.FixSkipped, message: "Left alone: its edition changed on Hardcover while it was moving"}
+			return fixOutcome{status: state.FixSkipped, message: "Skipped: its edition changed on Hardcover"}
 		}
-		return s.stopped(f, "Its edition changed on Hardcover part way through. Put back returns the reads that moved.")
+		return s.stopped(f, "Stopped: its edition changed on Hardcover")
 	}
 
 	// The reads: a planned read on the audiobook edition has moved; one on
@@ -567,7 +567,7 @@ func (s *Server) moveEdition(ctx context.Context, f state.EditionFix) fixOutcome
 		if err := fx.SetReadEdition(ctx, id, f.ToEditionID); err != nil {
 			left := len(pending) - i
 			return fixOutcome{status: state.FixPartial, moved: moved, message: fmt.Sprintf(
-				"Moved to the audiobook edition, but %d of its %d reads still need moving (%v)", left, len(moved)+left, err)}
+				"%d of %d reads didn't move (%v)", left, len(moved)+left, err)}
 		}
 		moved = append(moved, id)
 		if err := s.store.SaveEditionFixProgress(f.ASIN, moved); err != nil {
@@ -577,7 +577,7 @@ func (s *Server) moveEdition(ctx context.Context, f state.EditionFix) fixOutcome
 			return waitForDB(err)
 		}
 	}
-	return fixOutcome{status: state.FixDone, message: "Moved to the audiobook edition", moved: moved}
+	return fixOutcome{status: state.FixDone, message: "", moved: moved}
 }
 
 // logEditionFix records a move so Put back, and Remove, can undo it. It
@@ -611,11 +611,11 @@ func (s *Server) handlePutBackEdition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f == nil || (f.Status != state.FixDone && f.Status != state.FixPartial) {
-		writeError(w, http.StatusConflict, errors.New("this book hasn't been moved, so there's nothing to put back"))
+		writeError(w, http.StatusConflict, errors.New("nothing to put back"))
 		return
 	}
 	if f.FromEditionID == nil {
-		writeError(w, http.StatusConflict, errors.New("this book had no edition before the move, so there's none to put back"))
+		writeError(w, http.StatusConflict, errors.New("nothing to put back"))
 		return
 	}
 	fx, err := s.fixer()
@@ -638,7 +638,7 @@ func (s *Server) handlePutBackEdition(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		if f == nil || (f.Status != state.FixDone && f.Status != state.FixPartial) {
-			outcome = fail(http.StatusConflict, "this book's move is under way: try again when it finishes")
+			outcome = fail(http.StatusConflict, "still moving: try again in a moment")
 			return nil
 		}
 		act := state.SyncAction{ASIN: asin, Kind: state.ActionEditionFixed, UserBookID: f.UserBookID,
@@ -647,14 +647,14 @@ func (s *Server) handlePutBackEdition(w http.ResponseWriter, r *http.Request) {
 			outcome = fail(http.StatusConflict, "%v", err)
 			return nil
 		} else if err != nil {
-			outcome = fail(http.StatusBadGateway, "Hardcover didn't put the book back: %v", err)
+			outcome = fail(http.StatusBadGateway, "Hardcover didn't put it back (%v)", err)
 			return nil
 		}
 		if err := s.store.ClearActionKind(asin, state.ActionEditionFixed); err != nil {
 			outcome = fail(http.StatusInternalServerError, "%v", err)
 			return nil
 		}
-		if err := s.store.FinishEditionFix(asin, state.FixRestored, "Put back on its earlier edition", nil); err != nil {
+		if err := s.store.FinishEditionFix(asin, state.FixRestored, "", nil); err != nil {
 			outcome = fail(http.StatusInternalServerError, "%v", err)
 		}
 		return nil

@@ -10,7 +10,7 @@ import {
   queueEditionFixes,
   retryEditionFix,
 } from '../api'
-import { firstBatch, partialLine, plural } from './fixEditions'
+import { firstBatch, plural } from './fixEditions'
 import Toast from '../components/Toast'
 import { Button, Notice } from '../components/ui'
 import { errorMessage } from '../components/uiStyles'
@@ -22,11 +22,11 @@ function fromLabel(b: EditionFix): string {
   if (b.fromEditionId === null) return 'No edition'
   switch (b.fromFormat) {
     case 'audiobook':
-      return 'Another audiobook edition'
+      return 'Other audiobook'
     case 'other':
-      return 'Print or ebook edition'
+      return 'Print or ebook'
     default:
-      return 'Previous edition'
+      return 'Earlier edition'
   }
 }
 
@@ -35,7 +35,7 @@ const statusLabel: Record<NonNullable<EditionFix['status']>, string> = {
   running: 'Moving',
   done: 'Moved',
   partial: 'Needs attention',
-  skipped: 'Left alone',
+  skipped: 'Skipped',
   failed: "Didn't move",
   restored: 'Put back',
 }
@@ -67,7 +67,7 @@ function BookLine({ book }: { book: EditionFix }) {
         {book.author && <span className="font-normal text-muted"> · {book.author}</span>}
       </p>
       <p className="text-sm text-muted">
-        {fromLabel(book)} → Audible audiobook{!book.created && ' · your own entry'}
+        {fromLabel(book)} → Audiobook{!book.created && ' · added by you'}
       </p>
     </div>
   )
@@ -151,17 +151,13 @@ export default function FixEditionsPage() {
     setError(null)
     try {
       const res = await queueEditionFixes(chosen, includeOwn)
-      const remaining = preview.books.length - chosen.length
       setPreview(null)
       let msg =
         res.added === 0
           ? 'Nothing was moved: those books changed since you looked.'
-          : `Moving ${plural(res.added, 'book', 'books')} to the audiobook edition, one at a time.`
+          : `Moving ${plural(res.added, 'book', 'books')}.`
       if (res.added > 0 && res.skipped > 0) {
-        msg += ` ${plural(res.skipped, 'book was', 'books were')} left out because ${res.skipped === 1 ? 'it' : 'they'} changed since you looked.`
-      }
-      if (remaining > 0) {
-        msg += ` ${plural(remaining, 'more book is', 'more books are')} left for Find books to fix.`
+        msg += ` ${plural(res.skipped, 'book', 'books')} changed since you looked and ${res.skipped === 1 ? 'was' : 'were'} skipped.`
       }
       setToast(msg)
       await reload()
@@ -207,9 +203,7 @@ export default function FixEditionsPage() {
           )}
         </div>
         <p className="text-sm text-muted mt-1 max-w-2xl">
-          Books synced before the app could tell which edition is your Audible audiobook may sit on a print or ebook
-          edition on your Hardcover shelf. This moves them, with their reads, to the audiobook edition linked to your
-          Audible copy. Only your own shelf changes, never Hardcover's catalog, and you can put any moved book back.
+          Switches books on your Hardcover shelf to the audiobook edition of your Audible copy. Put back undoes it.
         </p>
         {preview !== null && (
           <div
@@ -224,31 +218,15 @@ export default function FixEditionsPage() {
                 disabled={busy}
                 onChange={(e) => void openPreview(e.target.checked)}
               />
-              Include books that were on my shelf before the app
+              Also show books I added myself
             </label>
             {count === 0 ? (
-              <p className="text-sm">
-                No books to move.
-                {preview.ownHidden > 0 &&
-                  ` ${plural(preview.ownHidden, 'book', 'books')} from your own entries ${preview.ownHidden === 1 ? 'is' : 'are'} left out.`}
-              </p>
+              <p className="text-sm">Nothing to fix.</p>
             ) : (
               <>
-                <p className="text-sm font-semibold">
-                  {plural(count, 'book', 'books')} can move to the audiobook edition. Nothing changes until you press
-                  Move.
-                </p>
+                <p className="text-sm font-semibold">{plural(count, 'book is', 'books are')} not on the audiobook edition.</p>
                 {count > batch && (
-                  <p className="text-sm">
-                    One move takes up to {batch.toLocaleString()} books, so the first {batch.toLocaleString()} are
-                    ticked. The other {(count - batch).toLocaleString()} will be here when you look again afterward.
-                  </p>
-                )}
-                {preview.ownHidden > 0 && (
-                  <p className="text-sm text-muted">
-                    {plural(preview.ownHidden, 'book', 'books')} from your own entries {preview.ownHidden === 1 ? 'is' : 'are'}{' '}
-                    left out.
-                  </p>
+                  <p className="text-sm">The first {batch.toLocaleString()} are ticked. Do the rest in a second round.</p>
                 )}
                 <ul className="flex flex-col gap-2 w-full max-h-96 overflow-y-auto">
                   {preview.books.map((b) => (
@@ -264,21 +242,12 @@ export default function FixEditionsPage() {
                     </li>
                   ))}
                 </ul>
-                <p className="text-sm text-muted">
-                  Only the ticked books move, even if more show up meanwhile. Untick any you put on their edition on
-                  purpose. Reads you put on another edition stay where they are.
-                </p>
-                {!fits && <p className="text-sm text-burgundy">Choose at most {batch.toLocaleString()} books for one move.</p>}
+                {!fits && <p className="text-sm text-burgundy">Tick at most {batch.toLocaleString()} books.</p>}
               </>
             )}
             {noEdition.length > 0 && (
               <div className="text-sm w-full">
-                <p>
-                  {plural(noEdition.length, 'book has', 'books have')} no edition on your shelf, so{' '}
-                  {noEdition.length === 1 ? "it isn't" : "they aren't"} moved: the app couldn't put{' '}
-                  {noEdition.length === 1 ? 'it' : 'them'} back to having no edition. You can pick the audiobook edition
-                  for {noEdition.length === 1 ? 'it' : 'them'} on Hardcover.
-                </p>
+                <p>Skipped, no edition set: pick one on Hardcover.</p>
                 <ul className="mt-1 text-muted">
                   {noEdition.map((b) => (
                     <li key={b.asin}>{b.title || b.asin}</li>
@@ -311,8 +280,8 @@ export default function FixEditionsPage() {
           {(fixes!.queued > 0 || finished) && (
             <div className="flex gap-2 flex-wrap mb-3">
               {fixes!.queued > 0 && (
-                <Button kind="secondary" onClick={() => act(null, cancelEditionFixes, 'Stopped the moves that were waiting.')}>
-                  Stop waiting moves
+                <Button kind="secondary" onClick={() => act(null, cancelEditionFixes, 'Stopped.')}>
+                  Stop
                 </Button>
               )}
               {finished && (
@@ -327,10 +296,7 @@ export default function FixEditionsPage() {
               <li key={b.asin} className="bg-panel border border-line rounded-xl p-4 flex flex-wrap gap-3 items-start justify-between min-w-0">
                 <div className="min-w-0 flex-1 basis-64">
                   <BookLine book={b} />
-                  {b.status === 'partial' && <p className="text-sm mt-1">{partialLine(b)}</p>}
-                  {b.message && b.message !== 'Moved to the audiobook edition' && (
-                    <p className="text-sm text-muted mt-1">{b.message}</p>
-                  )}
+                  {b.message && <p className="text-sm text-muted mt-1">{b.message}</p>}
                 </div>
                 <div className="flex gap-2 items-center flex-wrap">
                   {b.status && (
@@ -343,10 +309,10 @@ export default function FixEditionsPage() {
                       kind="secondary"
                       busy={isWorking(b.asin, 'retry')}
                       onClick={() =>
-                        act({ asin: b.asin, what: 'retry' }, () => retryEditionFix(b.asin), `Trying “${b.title}” again.`)
+                        act({ asin: b.asin, what: 'retry' }, () => retryEditionFix(b.asin), 'Trying again.')
                       }
                     >
-                      Retry remaining reads
+                      Retry
                     </Button>
                   )}
                   {(b.status === 'done' || b.status === 'partial') && b.fromEditionId !== null && (
@@ -357,7 +323,7 @@ export default function FixEditionsPage() {
                         act(
                           { asin: b.asin, what: 'putBack' },
                           () => putBackEdition(b.asin),
-                          `Put “${b.title}” back on its earlier edition.`,
+                          'Put back.',
                         )
                       }
                     >

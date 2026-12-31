@@ -408,7 +408,7 @@ type EditionMover interface {
 
 // ErrEditionChanged means the entry is no longer on the edition Fix
 // editions set, so putting it back was left alone.
-var ErrEditionChanged = errors.New("its edition changed on Hardcover since the move, so it was left alone")
+var ErrEditionChanged = errors.New("its edition was changed on Hardcover since the move, so it was left as is")
 
 // UndoEditionFix moves an entry Fix editions moved back to its earlier
 // edition, with the reads it moved. The reads go back first and the entry

@@ -367,8 +367,8 @@ edition linked to your Audible copy. Nothing changes until you press
 
 - By default only entries the app added are listed: an entry counts as
   the app's only when its id is one the app logged adding, so a book you
-  deleted and added again by hand is yours. Tick **Include books that
-  were on my shelf before the app** to add your own entries too; without
+  deleted and added again by hand is yours. Tick **Also show books I
+  added myself** to add your own entries too; without
   it the server moves none of them. Not wanted books are left out.
 - Every listed book has a tick box. Untick any you put on their edition on
   purpose. One move takes up to 1,000 books; a longer list has its first
@@ -389,8 +389,8 @@ edition linked to your Audible copy. Nothing changes until you press
   stops part way, or Hardcover answers with an error, the move picks up
   from what Hardcover shows instead of starting over or claiming it's
   done. A move where a read didn't go across shows **Needs attention**,
-  with **Retry remaining reads** and **Put back**; **Clear finished** and
-  **Stop waiting moves** leave it alone.
+  with **Retry** and **Put back**; **Clear finished** and
+  **Stop** leave it alone.
 - Each move is logged as it goes. **Put back** moves the reads it moved,
   then the book, back to the edition it had, unless you've picked another
   one since; if it stops part way, pressing it again finishes. **Remove

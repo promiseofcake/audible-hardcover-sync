@@ -18,12 +18,3 @@ export function firstBatch(books: EditionFix[], limit: number, includeOwn: boole
   }
   return books.slice(0, n)
 }
-
-// partialLine says what a part-done move left, in plain words.
-export function partialLine(b: EditionFix): string {
-  const pending = b.pendingReads ?? 0
-  if (pending === 0) return 'The move stopped part way.'
-  const total = pending + (b.movedReads ?? 0)
-  return `The book moved to its audiobook edition, but ${pending} of ${plural(total, 'read', 'reads')} still ${pending === 1 ? 'needs' : 'need'} updating.`
-}
-
