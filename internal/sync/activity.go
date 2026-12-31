@@ -143,8 +143,8 @@ func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) (fail
 	idx := map[string][]int{}
 	for i, item := range items {
 		status, _, started := desiredStatus(item)
-		if !started {
-			continue
+		if !started || item.KidsShared {
+			continue // a kids-profile book never syncs, so it needs no date
 		}
 		prior, err := d.Store.Get(item.ASIN)
 		if err != nil || !changedSince(item, status, prior) {

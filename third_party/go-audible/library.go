@@ -489,6 +489,13 @@ func (c *Client) GetBook(ctx context.Context, asin string, opts ...LibraryOption
 	return &response.Item, nil
 }
 
+// GetRaw returns the raw body of a read-only GET to an API path such as
+// "/1.0/library?response_groups=origin". It never sends a body or another
+// method, so callers can use it to look at fields this SDK doesn't model.
+func (c *Client) GetRaw(ctx context.Context, path string) ([]byte, error) {
+	return c.doAPIRequest(ctx, "GET", path, "")
+}
+
 // doAPIRequest performs an authenticated API request.
 func (c *Client) doAPIRequest(ctx context.Context, method, path, body string) ([]byte, error) {
 	// Ensure we're authenticated

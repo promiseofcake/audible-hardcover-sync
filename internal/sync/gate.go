@@ -28,9 +28,21 @@ func Held(mode string, shared bool, d state.Decision) bool {
 	return mode == ModeConfirmAll || (mode == ModeConfirmShared && shared)
 }
 
-// allowed reports whether the sync may write item to Hardcover. A per-book
-// decision always beats the mode.
+// Waiting reports whether b waits for the user's review under mode: Held,
+// except that a book shared with a kids profile never waits, because it
+// never syncs.
+func Waiting(mode string, b state.ReviewBook) bool {
+	return !b.KidsShared && Held(mode, b.Shared, b.Decision)
+}
+
+// allowed reports whether the sync may write item to Hardcover. A book
+// shared with a kids profile never syncs, whatever was decided for it
+// (books the sync wrote earlier carry an automatic Sync decision). Past
+// that, a per-book decision always beats the mode.
 func allowed(mode string, item audible.LibraryItem, rb *state.ReviewBook) bool {
+	if item.KidsShared {
+		return false
+	}
 	d := decisionOf(rb)
 	switch d {
 	case state.DecisionSync:
@@ -65,7 +77,7 @@ type reviewStore interface {
 func seeReviewBook(store reviewStore, item audible.LibraryItem, status state.Status) (rb *state.ReviewBook, ok bool) {
 	err := store.SeeReviewBook(state.ReviewBook{
 		ASIN: item.ASIN, Title: item.Title, Author: item.Author, CoverURL: item.CoverURL,
-		Shared: item.Shared, Status: status, PercentComplete: item.PercentComplete,
+		Shared: item.Shared, KidsShared: item.KidsShared, Status: status, PercentComplete: item.PercentComplete,
 	})
 	if err != nil {
 		slog.Error("record review book", "asin", item.ASIN, "error", err)

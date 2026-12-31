@@ -49,7 +49,7 @@ func NotifyWaiting(ctx context.Context, store *state.Store, n Notifier, mode, fr
 	}
 	var asins []string
 	for _, b := range books {
-		if Held(mode, b.Shared, b.Decision) {
+		if Waiting(mode, b) {
 			asins = append(asins, b.ASIN)
 		}
 	}

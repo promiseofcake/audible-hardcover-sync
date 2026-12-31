@@ -89,10 +89,14 @@ type Result struct {
 	Unmatched int
 	Errored   int
 	Waiting   int // held for the user's review
-	Skipped   int // Not wanted, or shared under skip_shared
+	Skipped   int // Not wanted, shared under skip_shared, or shared with a kids profile
 	Held      int // activity the sync couldn't place, left for a person
 	Baseline  int // first seen with activity before the start date
 	Deferred  int // changed, but its listening date couldn't be looked up: retried next sync
+
+	// KidsShared counts the skipped books shared with a kids profile. They
+	// get no Hardcover writes; anything already on Hardcover stays there.
+	KidsShared int
 }
 
 // Run performs one sync pass: for each Audible library item, it computes
@@ -174,7 +178,10 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			continue
 		}
 		if !allowed(d.SyncMode, item, rb) {
-			if Held(d.SyncMode, item.Shared, decisionOf(rb)) {
+			if item.KidsShared {
+				result.Skipped++
+				result.KidsShared++
+			} else if Held(d.SyncMode, item.Shared, decisionOf(rb)) {
 				result.Waiting++
 			} else {
 				result.Skipped++

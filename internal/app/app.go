@@ -117,7 +117,7 @@ func (a *App) Sync(ctx context.Context) (state.SyncReport, error) {
 	a.notifyFinished(ctx, deps)
 	slog.Info("sync complete", "synced", result.Synced, "unchanged", result.Unchanged,
 		"unmatched", result.Unmatched, "errored", result.Errored,
-		"waiting", result.Waiting, "skipped", result.Skipped)
+		"waiting", result.Waiting, "skipped", result.Skipped, "kids_profile", result.KidsShared)
 	return report, nil
 }
 

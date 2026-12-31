@@ -56,6 +56,8 @@ export interface ReviewItem {
   author: string
   coverUrl?: string
   shared: boolean
+  // kidsShared: shared with a kids profile on Audible, so it never syncs.
+  kidsShared?: boolean
   status: string
   percentComplete: number
   decision: ReviewDecision

@@ -31,6 +31,7 @@ type ReviewItem struct {
 	Title, Author   string
 	CoverURL        string
 	Shared          bool
+	KidsShared      bool
 	Status          state.Status
 	PercentComplete float64
 	Decision        state.Decision
@@ -67,7 +68,7 @@ func (a *App) ReviewBooks(filter, q string) ([]ReviewItem, error) {
 		}
 		items = append(items, ReviewItem{
 			ASIN: b.ASIN, Title: b.Title, Author: b.Author, CoverURL: b.CoverURL,
-			Shared: b.Shared, Status: b.Status, PercentComplete: b.PercentComplete,
+			Shared: b.Shared, KidsShared: b.KidsShared, Status: b.Status, PercentComplete: b.PercentComplete,
 			Decision: b.Decision, CanRemove: can,
 		})
 	}
@@ -86,7 +87,7 @@ func (a *App) waitingBooks() ([]state.ReviewBook, error) {
 	}
 	var out []state.ReviewBook
 	for _, b := range undecided {
-		if syncpkg.Held(p.SyncMode, b.Shared, b.Decision) {
+		if syncpkg.Waiting(p.SyncMode, b) {
 			out = append(out, b)
 		}
 	}
@@ -119,11 +120,11 @@ func (a *App) HiddenFromMatches(asins []string) (map[string]bool, error) {
 			return nil, err
 		}
 		// A book with no row is undecided and not shared.
-		shared, d := false, state.DecisionNone
+		b := state.ReviewBook{ASIN: asin}
 		if rb != nil {
-			shared, d = rb.Shared, rb.Decision
+			b = *rb
 		}
-		if d == state.DecisionNotWanted || syncpkg.Held(p.SyncMode, shared, d) {
+		if b.Decision == state.DecisionNotWanted || b.KidsShared || syncpkg.Waiting(p.SyncMode, b) {
 			hidden[asin] = true
 		}
 	}

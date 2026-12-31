@@ -47,6 +47,11 @@ type LibraryItem struct {
 	// Shared is true when the book was shared into the household library
 	// (Audible origin_type "Sharing") rather than purchased by this account.
 	Shared bool
+	// KidsShared is true when the account has shared the book with one of
+	// its Audible kids profiles. Such books never sync: they are the
+	// children's listening, not the account holder's. See kidsShared for
+	// how it is detected.
+	KidsShared bool
 }
 
 // originTypeSharing is the Audible origin_type of a book shared into the
@@ -159,7 +164,26 @@ func toLibraryItem(b audiblesdk.Book) LibraryItem {
 		CoverURL:        cmp.Or(b.ProductImages.Image500, b.ProductImages.Image1024),
 		RuntimeSeconds:  b.RuntimeMinutes * 60,
 		Shared:          b.OriginType == originTypeSharing,
+		KidsShared:      kidsShared(b),
 	}
+}
+
+// kidsShared reports whether b is shared with a kids profile.
+//
+// Audible's documented library response groups have no field for this
+// (the "Share to Kids Profile" action exists only in the app and on the
+// website), so the field has to be read off a real library first with
+// tools/probe-sharing. Until that is done this reports false and no book
+// is skipped for it.
+func kidsShared(b audiblesdk.Book) bool {
+	return false
+}
+
+// GetRaw is a read-only GET of an Audible API path, returning the raw
+// body. It is for development tools that look at fields this project
+// doesn't model.
+func (c *Client) GetRaw(ctx context.Context, path string) ([]byte, error) {
+	return c.sdk.GetRaw(ctx, path)
 }
 
 // parseAudibleTimestamp parses an ISO 8601 timestamp from Audible's API
