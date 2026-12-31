@@ -401,6 +401,24 @@ edition linked to your Audible copy. Nothing changes until you press
   Audible copy, stays under **Audiobook editions to add**. Once it's
   added there, **Find books to fix** picks it up.
 
+### Fix read dates
+
+Hardcover dates a read it adds for a Read book with the day of the write,
+so books synced before this fix may show the sync day instead of when you
+finished them. **Fix read dates** on the **Needs you** page lists the reads
+the app added on books Audible shows as finished, whose dates are the sync
+day, with the dates they would get. Nothing changes until you press **Fix**.
+
+- The finish date becomes Audible's finish date, or none when Audible
+  has none. A start date that is the sync day is cleared: Audible has no
+  start date to put there.
+- Only reads the app added change. Reads you added yourself, and any date
+  that isn't the sync day (one you set), are left as they are.
+- Changes run one read at a time on the import queue's worker. A read
+  whose dates changed on Hardcover after the preview is skipped.
+- Each change keeps the dates it replaced. **Put back** restores them,
+  unless you've changed the read's dates since.
+
 The web UI refuses import requests made by other sites' pages, so a page
 you visit can't use your token to write to Hardcover.
 
@@ -468,7 +486,10 @@ Finished books**.
   - Status (Read for finished, Currently Reading for in-progress).
   - The audiobook edition (matched by Audible ASIN, falling back to any
     edition with audio duration).
-  - The finish date from Audible's listening history (finished books only).
+  - The finish date from Audible's listening history (finished books only),
+    set on the read itself, with no start date: Audible doesn't record when
+    you started a book. When Audible has no finish date the read has none,
+    rather than the day of the sync.
   - Your Audible star rating (if you've rated the book on Audible).
   - Listening progress (in-progress books), from Audible's percent complete
     and the length of the Hardcover edition (its running time, else its

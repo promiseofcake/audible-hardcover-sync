@@ -37,6 +37,7 @@ type HardcoverClient interface {
 	FinishRead(ctx context.Context, readID int64, finishedAt time.Time) error
 	ClearFinishDate(ctx context.Context, userBookID int64) error
 	ClearReadFinishDate(ctx context.Context, readID int64) error
+	SetReadDates(ctx context.Context, readID int64, startedAt, finishedAt *time.Time) error
 	UpdateUserBookStatus(ctx context.Context, userBookID int64, statusID int, rating *int, userDate *time.Time, editionID *int64) (hardcover.Entry, error)
 	ReadIDs(ctx context.Context, userBookID int64) ([]int64, error)
 }
@@ -315,19 +316,21 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			queueFinished(d, item, prior, item.Rating != nil, entry.Slug)
 		}
 
-		// Audible can mark a book finished without a date (e.g. "mark as
-		// finished" partway through). Hardcover would fill in today, so the
-		// date is cleared instead, on the read the insert returned: a lookup
-		// can still miss it. A failure here is only logged.
-		if status == state.StatusFinished && userDate == nil {
+		// Hardcover dates the read it adds for a Read book with the day of
+		// the insert. The dates go on that read itself, from the insert's
+		// response (a lookup can still miss it): no start, since Audible
+		// doesn't say when listening began, and Audible's finish date, or
+		// none when Audible has none (e.g. "mark as finished" partway
+		// through). Never the sync day. A failure here is only logged.
+		if status == state.StatusFinished {
 			var err error
 			if readID := newestRead(entry.ReadIDs()); readID != 0 {
-				err = d.Hardcover.ClearReadFinishDate(ctx, readID)
-			} else {
+				err = d.Hardcover.SetReadDates(ctx, readID, nil, userDate)
+			} else if userDate == nil {
 				err = d.Hardcover.ClearFinishDate(ctx, entry.ID)
 			}
 			if err != nil {
-				slog.Error("clear hardcover finish date", "asin", item.ASIN, "book_id", bookID, "error", err)
+				slog.Error("set hardcover read dates", "asin", item.ASIN, "book_id", bookID, "error", err)
 			}
 		}
 

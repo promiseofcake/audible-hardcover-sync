@@ -180,6 +180,79 @@ func (c *Client) ClearFinishDate(ctx context.Context, userBookID int64) error {
 	return c.updateRead(ctx, reads[0].ID, map[string]any{"finished_at": nil})
 }
 
+// SetReadDates sets one read's start and finish dates; nil clears one.
+// The read's progress and edition stay as they are.
+func (c *Client) SetReadDates(ctx context.Context, readID int64, startedAt, finishedAt *time.Time) error {
+	return c.updateRead(ctx, readID, map[string]any{"started_at": dateOrNil(startedAt), "finished_at": dateOrNil(finishedAt)})
+}
+
+// SetReadDateStrings is SetReadDates with dates as Hardcover writes them
+// (YYYY-MM-DD); "" clears one.
+func (c *Client) SetReadDateStrings(ctx context.Context, readID int64, startedAt, finishedAt string) error {
+	return c.updateRead(ctx, readID, map[string]any{"started_at": stringOrNil(startedAt), "finished_at": stringOrNil(finishedAt)})
+}
+
+func dateOrNil(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.Format(dateLayout)
+}
+
+func stringOrNil(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// ReadDates is one read's start and finish dates as YYYY-MM-DD, "" when
+// it has none.
+type ReadDates struct {
+	ID         int64
+	UserBookID int64
+	StartedAt  string
+	FinishedAt string
+}
+
+// day keeps the date part of a date or timestamp Hardcover returns.
+func day(s *string) string {
+	if s == nil {
+		return ""
+	}
+	if len(*s) >= 10 {
+		return (*s)[:10]
+	}
+	return *s
+}
+
+// ReadDatesFor returns the dates of the given reads, by id. A read that
+// no longer exists is left out.
+func (c *Client) ReadDatesFor(ctx context.Context, readIDs []int64) (map[int64]ReadDates, error) {
+	out := map[int64]ReadDates{}
+	for start := 0; start < len(readIDs); start += 200 {
+		ids := readIDs[start:min(start+200, len(readIDs))]
+		var res struct {
+			Reads []struct {
+				ID         int64   `json:"id"`
+				UserBookID int64   `json:"user_book_id"`
+				StartedAt  *string `json:"started_at"`
+				FinishedAt *string `json:"finished_at"`
+			} `json:"user_book_reads"`
+		}
+		q := `query ReadDates($ids: [Int!]!) {
+			user_book_reads(where: {id: {_in: $ids}}) { id user_book_id started_at finished_at }
+		}`
+		if err := c.do(ctx, q, map[string]any{"ids": ids}, &res); err != nil {
+			return nil, fmt.Errorf("fetch read dates: %w", err)
+		}
+		for _, r := range res.Reads {
+			out[r.ID] = ReadDates{ID: r.ID, UserBookID: r.UserBookID, StartedAt: day(r.StartedAt), FinishedAt: day(r.FinishedAt)}
+		}
+	}
+	return out, nil
+}
+
 // ClearReadFinishDate removes the finish date from one read. Callers that
 // have the read id from a mutation response use it instead of
 // ClearFinishDate, whose lookup can miss a read Hardcover just added.

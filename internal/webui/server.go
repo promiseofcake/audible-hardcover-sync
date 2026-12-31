@@ -17,6 +17,7 @@ import (
 	"net/http"
 	gosync "sync"
 
+	"github.com/kbuechl/audible-hardcover-sync/internal/audible"
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
 	"github.com/kbuechl/audible-hardcover-sync/internal/state"
 )
@@ -43,6 +44,10 @@ type Server struct {
 	testImporter AudibleImporter
 	// testFixer replaces the Hardcover client for Fix editions in tests.
 	testFixer EditionFixer
+	// testDater and testAudibleLibrary replace Hardcover and Audible for
+	// Fix read dates in tests.
+	testDater          ReadDater
+	testAudibleLibrary func(context.Context) ([]audible.LibraryItem, error)
 	// queueWake tells the import queue's worker an import was queued.
 	queueWake chan struct{}
 	// bookOps marks a book busy with an import, a match, a Not wanted or a
@@ -82,6 +87,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/edition-fixes/clear", s.handleClearEditionFixes)
 	mux.HandleFunc("POST /api/edition-fixes/{asin}/put-back", s.handlePutBackEdition)
 	mux.HandleFunc("POST /api/edition-fixes/{asin}/retry", s.handleRetryEditionFix)
+	mux.HandleFunc("GET /api/read-date-fixes", s.handleReadDateFixes)
+	mux.HandleFunc("GET /api/read-date-fixes/preview", s.handleReadDatePreview)
+	mux.HandleFunc("POST /api/read-date-fixes", s.handleQueueReadDateFixes)
+	mux.HandleFunc("POST /api/read-date-fixes/cancel", s.handleCancelReadDateFixes)
+	mux.HandleFunc("POST /api/read-date-fixes/clear", s.handleClearReadDateFixes)
+	mux.HandleFunc("POST /api/read-date-fixes/{readID}/put-back", s.handlePutBackReadDates)
 	mux.HandleFunc("GET /api/editions/missing", s.handleMissingEditions)
 	mux.HandleFunc("POST /api/editions/{asin}/dismiss", s.handleDismissEdition)
 	if s.svc != nil {

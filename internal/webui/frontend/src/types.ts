@@ -182,3 +182,35 @@ export interface EditionFixResult {
   added: number
   skipped: number
 }
+
+// ReadDateFix is a read the app added whose dates Fix read dates would
+// change, or has changed. Dates are YYYY-MM-DD, '' for none.
+export interface ReadDateFix {
+  readId: number
+  asin: string
+  title: string
+  author: string
+  slug?: string
+  userBookId: number
+  started: string
+  finished: string
+  newStarted: string
+  newFinished: string
+  status?: 'queued' | 'running' | 'done' | 'skipped' | 'failed' | 'restored'
+  message?: string
+}
+
+export interface ReadDatePreview {
+  reads: ReadDateFix[]
+  batchLimit: number
+}
+
+export interface ReadDateFixes {
+  items: ReadDateFix[]
+  queued: number
+  running: number
+  done: number
+  skipped: number
+  failed: number
+  restored: number
+}

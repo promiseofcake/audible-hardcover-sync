@@ -3,6 +3,7 @@ import type { Status } from '../types'
 import MatchesPage from './MatchesPage'
 import EditionsPage from './EditionsPage'
 import FixEditionsPage from './FixEditionsPage'
+import FixReadDatesPage from './FixReadDatesPage'
 import ImportQueuePanel from '../components/ImportQueuePanel'
 import AllCaughtUp from '../components/AllCaughtUp'
 import { ImportQueueContext, useImportQueue } from '../hooks/useImportQueue'
@@ -66,6 +67,7 @@ export default function NeedsYouPage({ status = null, onSyncStarted = () => {} }
           <MatchesPage status={status} onSyncStarted={onSyncStarted} reloadKey={reloadKey} onLoaded={setUnmatched} />
           <EditionsPage reloadKey={reloadKey} onLoaded={setEditions} />
           <FixEditionsPage />
+          <FixReadDatesPage />
         </div>
       </div>
     </ImportQueueContext.Provider>

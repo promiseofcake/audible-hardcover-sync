@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/audible"
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
@@ -287,13 +288,25 @@ func TestRelisten_UsesReadsOwnEdition(t *testing.T) {
 	}
 }
 
-// A book added as Read without a date has the date cleared on the read the
-// insert returned; the lookup would miss that read.
-func TestRun_InsertClearsDateOnResponseRead(t *testing.T) {
-	fh := newFakeHardcover()
-	fh.insertRead = true
-	runA1(t, fh, newTestStore(t), audible.LibraryItem{ASIN: "A1", IsFinished: true, PercentComplete: 100})
-	if fmt.Sprint(fh.clearedReads) != "[9001]" || len(fh.clearedDates) != 0 {
-		t.Errorf("cleared reads %v, by entry %v; want read 9001 only", fh.clearedReads, fh.clearedDates)
+// A book added as Read gets its dates on the read the insert returned (the
+// lookup would miss that read): no start, and Audible's finish date, or
+// none when Audible has none. Never the sync day Hardcover would put there.
+func TestRun_InsertDatesTheResponseRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		finished *time.Time
+		want     [2]string
+	}{
+		{"without a date", nil, [2]string{"", ""}},
+		{"with Audible's date", ptrTime("2025-03-09T22:10:00Z"), [2]string{"", "2025-03-09"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHardcover()
+			fh.insertRead = true
+			runA1(t, fh, newTestStore(t), audible.LibraryItem{ASIN: "A1", IsFinished: true, PercentComplete: 100, FinishedAt: tc.finished})
+			if got, ok := fh.datedReads[9001]; !ok || got != tc.want || len(fh.datedReads) != 1 || len(fh.clearedDates) != 0 {
+				t.Errorf("dated reads %v, cleared by entry %v; want read 9001 dated %v", fh.datedReads, fh.clearedDates, tc.want)
+			}
+		})
 	}
 }

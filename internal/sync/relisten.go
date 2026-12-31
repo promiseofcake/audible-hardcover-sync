@@ -220,14 +220,26 @@ func moveStatus(ctx context.Context, d Deps, item audible.LibraryItem, status st
 	}
 	percent := item.PercentComplete
 	switch {
-	case statusID == hardcover.StatusRead && userDate == nil:
-		// Hardcover fills in today when a book becomes Read without a date.
-		// With no read identified, a wrong date beats guessing and
-		// touching one of the user's past reads.
-		if readID == 0 {
+	case statusID == hardcover.StatusRead:
+		// Hardcover dates a read it adds with the day of the write, so the
+		// dates go on the read itself: Audible's finish date, or none when
+		// Audible has none, never the sync day. A read Hardcover added has
+		// no known start; the user's own open read keeps its start. With no
+		// read identified, a wrong date beats guessing and touching one of
+		// the user's past reads.
+		var err error
+		switch {
+		case readID == 0:
 			slog.Info("finish date left as Hardcover set it: no read identified", "asin", item.ASIN, "book_id", bookID)
-		} else if err := d.Hardcover.ClearReadFinishDate(ctx, readID); err != nil {
-			slog.Error("clear hardcover finish date", "asin", item.ASIN, "book_id", bookID, "error", err)
+		case finishedInPlace != 0 && userDate != nil:
+			err = d.Hardcover.FinishRead(ctx, readID, *userDate)
+		case finishedInPlace != 0:
+			err = d.Hardcover.ClearReadFinishDate(ctx, readID)
+		default:
+			err = d.Hardcover.SetReadDates(ctx, readID, nil, userDate)
+		}
+		if err != nil {
+			slog.Error("set hardcover read dates", "asin", item.ASIN, "book_id", bookID, "error", err)
 		}
 	case status == state.StatusInProgress:
 		if err := setEntryProgress(ctx, d, item, entry); err != nil {

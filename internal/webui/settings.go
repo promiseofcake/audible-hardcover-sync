@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/app"
+	"github.com/kbuechl/audible-hardcover-sync/internal/audible"
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
 	"github.com/kbuechl/audible-hardcover-sync/internal/state"
 )
@@ -18,6 +19,7 @@ import (
 // token, only whether they work.
 type Service interface {
 	Hardcover() *hardcover.Client
+	AudibleLibrary(ctx context.Context) ([]audible.LibraryItem, error)
 	AudibleStatus() app.AudibleStatus
 	HardcoverStatus(ctx context.Context) app.HardcoverStatus
 	StartAudibleLogin() (string, error)

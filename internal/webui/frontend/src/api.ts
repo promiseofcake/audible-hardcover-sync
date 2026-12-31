@@ -1,4 +1,4 @@
-import type { AddMissingPreview, EditionFix, EditionFixPreview, EditionFixResult, EditionFixes, AddMissingResult, CancelImportsResult, ImportItem, ImportQueue, MissingEdition, UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
+import type { ReadDateFix, ReadDateFixes, ReadDatePreview, AddMissingPreview, EditionFix, EditionFixPreview, EditionFixResult, EditionFixes, AddMissingResult, CancelImportsResult, ImportItem, ImportQueue, MissingEdition, UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
 
 async function fetchOK(input: RequestInfo, init?: RequestInit): Promise<Response> {
   const res = await fetch(input, init)
@@ -240,4 +240,39 @@ export async function clearEditionFixes(): Promise<void> {
 // putBackEdition moves a fixed book back to the edition it had.
 export async function putBackEdition(asin: string): Promise<void> {
   await fetchOK(`/api/edition-fixes/${encodeURIComponent(asin)}/put-back`, { method: 'POST' })
+}
+
+// previewReadDateFixes lists the reads the app added whose dates are the
+// sync day, with the dates they would get.
+export function previewReadDateFixes(): Promise<ReadDatePreview> {
+  return fetchJSON('/api/read-date-fixes/preview')
+}
+
+// queueReadDateFixes changes exactly the reads confirmed from the preview;
+// any that changed since are skipped.
+export function queueReadDateFixes(reads: ReadDateFix[]): Promise<EditionFixResult> {
+  return fetchJSON('/api/read-date-fixes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      reads: reads.map((r) => ({ readId: r.readId, started: r.started, finished: r.finished, newStarted: r.newStarted, newFinished: r.newFinished })),
+    }),
+  })
+}
+
+export function fetchReadDateFixes(): Promise<ReadDateFixes> {
+  return fetchJSON('/api/read-date-fixes')
+}
+
+export function cancelReadDateFixes(): Promise<{ cancelled: number }> {
+  return fetchJSON('/api/read-date-fixes/cancel', { method: 'POST' })
+}
+
+export async function clearReadDateFixes(): Promise<void> {
+  await fetchOK('/api/read-date-fixes/clear', { method: 'POST' })
+}
+
+// putBackReadDates restores a changed read's earlier dates.
+export async function putBackReadDates(readId: number): Promise<void> {
+  await fetchOK(`/api/read-date-fixes/${readId}/put-back`, { method: 'POST' })
 }

@@ -335,3 +335,40 @@ func TestClient_EntryEditionsAndMoves(t *testing.T) {
 		t.Errorf("updates = %d, want 2", len(sent))
 	}
 }
+
+// SetReadDates sends both dates, null for one it clears, and nothing else.
+func TestClient_SetReadDates(t *testing.T) {
+	finished := time.Date(2025, 3, 9, 0, 0, 0, 0, time.UTC)
+	var got map[string]any
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		got = vars["object"].(map[string]any)
+		return map[string]any{"update_user_book_read": map[string]any{"id": 901, "error": nil}}, nil
+	})
+	if err := c.SetReadDates(context.Background(), 901, nil, &finished); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]any{"started_at": nil, "finished_at": "2025-03-09"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("object = %v, want %v", got, want)
+	}
+}
+
+// ReadDatesFor keeps the date part of what Hardcover returns.
+func TestClient_ReadDatesFor(t *testing.T) {
+	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
+		return map[string]any{"user_book_reads": []map[string]any{
+			{"id": 901, "user_book_id": 101, "started_at": "2026-12-30", "finished_at": "2025-03-09T00:00:00+00:00"},
+			{"id": 902, "user_book_id": 101, "started_at": nil, "finished_at": nil},
+		}}, nil
+	})
+	got, err := c.ReadDatesFor(context.Background(), []int64{901, 902})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int64]ReadDates{
+		901: {ID: 901, UserBookID: 101, StartedAt: "2026-12-30", FinishedAt: "2025-03-09"},
+		902: {ID: 902, UserBookID: 101},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("= %v, want %v", got, want)
+	}
+}

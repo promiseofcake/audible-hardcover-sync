@@ -254,3 +254,13 @@ func (a *App) loadAudible() (*audible.Client, error) {
 	}
 	return c, nil
 }
+
+// AudibleLibrary reads the user's Audible library, for web UI pages that
+// need what Audible knows about each book, like its finish date.
+func (a *App) AudibleLibrary(ctx context.Context) ([]audible.LibraryItem, error) {
+	c, err := a.loadAudible()
+	if err != nil {
+		return nil, err
+	}
+	return c.FetchLibrary(ctx)
+}

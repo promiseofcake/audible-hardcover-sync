@@ -67,6 +67,9 @@ type fakeHardcover struct {
 	// StartRead did not open (reads a status change added).
 	readProgress map[int64]int
 	clearedReads []int64
+	// datedReads records SetReadDates by read id: start and finish as
+	// YYYY-MM-DD, "" for none.
+	datedReads map[int64][2]string
 	// finishInPlace makes a move to Read finish the entry's open read
 	// instead of adding one, as Hardcover did live on 2026-11-08.
 	finishInPlace  bool
@@ -326,6 +329,21 @@ func (f *fakeHardcover) entry(userBookID int64, reads []int64) hardcover.Entry {
 
 func (f *fakeHardcover) ClearReadFinishDate(ctx context.Context, readID int64) error {
 	f.clearedReads = append(f.clearedReads, readID)
+	return nil
+}
+
+func (f *fakeHardcover) SetReadDates(ctx context.Context, readID int64, startedAt, finishedAt *time.Time) error {
+	if f.datedReads == nil {
+		f.datedReads = map[int64][2]string{}
+	}
+	var d [2]string
+	if startedAt != nil {
+		d[0] = startedAt.Format("2006-01-02")
+	}
+	if finishedAt != nil {
+		d[1] = finishedAt.Format("2006-01-02")
+	}
+	f.datedReads[readID] = d
 	return nil
 }
 
@@ -1229,14 +1247,14 @@ func TestRun_FinishesCurrentlyReading(t *testing.T) {
 		item        audible.LibraryItem
 		statusID    int
 		wantUpdate  *upsertCall
-		wantCleared []int64
+		wantDated   map[int64][2]string
 		wantCreated []int64
 		wantResult  Result
 	}{
 		{"Currently Reading + finished becomes Read with date, no rating", finished, hardcover.StatusCurrentlyReading,
-			&upsertCall{statusID: hardcover.StatusRead, userDate: finishedAt}, nil, []int64{9001}, Result{Synced: 1}},
-		{"Currently Reading + finished without date clears the new read's date", undated, hardcover.StatusCurrentlyReading,
-			&upsertCall{statusID: hardcover.StatusRead}, []int64{9001}, []int64{9001}, Result{Synced: 1}},
+			&upsertCall{statusID: hardcover.StatusRead, userDate: finishedAt}, map[int64][2]string{9001: {"", "2026-10-01"}}, []int64{9001}, Result{Synced: 1}},
+		{"Currently Reading + finished without date leaves the new read undated", undated, hardcover.StatusCurrentlyReading,
+			&upsertCall{statusID: hardcover.StatusRead}, map[int64][2]string{9001: {"", ""}}, []int64{9001}, Result{Synced: 1}},
 		{"Read is untouched", finished, hardcover.StatusRead, nil, nil, nil, Result{Unchanged: 1}},
 		{"Did Not Finish + finished is untouched", finished, hardcover.StatusDidNotFinish, nil, nil, nil, Result{Unchanged: 1}},
 	}
@@ -1265,8 +1283,8 @@ func TestRun_FinishesCurrentlyReading(t *testing.T) {
 			case tt.wantUpdate != nil && describeCall(got) != describeCall(*tt.wantUpdate):
 				t.Errorf("status update = %s, want %s", describeCall(got), describeCall(*tt.wantUpdate))
 			}
-			if fmt.Sprint(fh.clearedReads) != fmt.Sprint(tt.wantCleared) || len(fh.clearedDates) != 0 {
-				t.Errorf("cleared reads = %v (by entry %v), want %v", fh.clearedReads, fh.clearedDates, tt.wantCleared)
+			if fmt.Sprint(fh.datedReads) != fmt.Sprint(tt.wantDated) || len(fh.clearedReads) != 0 || len(fh.clearedDates) != 0 {
+				t.Errorf("dated reads = %v (cleared %v, by entry %v), want %v", fh.datedReads, fh.clearedReads, fh.clearedDates, tt.wantDated)
 			}
 			acts, _ := store.Actions("A1")
 			if tt.wantUpdate == nil {
@@ -1372,5 +1390,26 @@ func TestRun_FinishCurrentlyReadingBeatsTrackedRelisten(t *testing.T) {
 	}
 	if got, _ := store.Get("A1"); got.RelistenReadID != nil {
 		t.Errorf("RelistenReadID = %v, want cleared", *got.RelistenReadID)
+	}
+}
+
+// The user's own open read that a move to Read finishes in place gets
+// Audible's finish date on the read itself, and keeps its start.
+func TestRun_FinishInPlaceDatesTheReadAndKeepsItsStart(t *testing.T) {
+	const isbn = "9780641723445"
+	fh := newFakeHardcover()
+	fh.finishInPlace = true
+	fh.byISBN[isbn] = 777
+	fh.reads[450] = &fakeRead{userBookID: 200}
+	fh.existingReads[200] = []int64{400}
+	fh.userBooks[777] = hardcover.UserBook{ID: 200, BookID: 777, StatusID: hardcover.StatusCurrentlyReading}
+	fh.statusResponse = []int64{400, 450}
+	finishedAt := ptrTime("2026-09-14T03:00:00Z")
+	runOnce(t, &fakeAudible{items: []audible.LibraryItem{{ASIN: "A1", ISBN13: isbn, IsFinished: true, PercentComplete: 100, FinishedAt: finishedAt}}}, fh, newTestStore(t))
+	if r := fh.reads[450]; r.finishedAt == nil || !r.finishedAt.Equal(*finishedAt) {
+		t.Errorf("read 450 finished %v, want %v", r.finishedAt, finishedAt)
+	}
+	if len(fh.datedReads) != 0 || len(fh.clearedReads) != 0 {
+		t.Errorf("dated %v cleared %v, want the start left alone", fh.datedReads, fh.clearedReads)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/app"
+	"github.com/kbuechl/audible-hardcover-sync/internal/audible"
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
 	"github.com/kbuechl/audible-hardcover-sync/internal/state"
 )
@@ -72,6 +73,9 @@ func (f *fakeService) Preferences() (state.Preferences, error) {
 func (f *fakeService) SavePreferences(state.Preferences) error { return f.prefsErr }
 
 func (f *fakeService) Hardcover() *hardcover.Client { return nil }
+func (f *fakeService) AudibleLibrary(context.Context) ([]audible.LibraryItem, error) {
+	return nil, nil
+}
 func (f *fakeService) AudibleStatus() app.AudibleStatus {
 	return app.AudibleStatus{Connected: true}
 }
