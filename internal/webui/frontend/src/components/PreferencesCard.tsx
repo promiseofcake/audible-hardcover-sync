@@ -25,11 +25,6 @@ const syncModes: { value: Preferences['syncMode']; label: string; hint: string }
   { value: 'all', label: 'Sync everything', hint: 'Every book you start on Audible goes to Hardcover.' },
   { value: 'skip_shared', label: 'Skip shared books', hint: 'Books shared from another Audible account are left out.' },
   { value: 'confirm_shared', label: 'Confirm shared books', hint: 'Shared books wait on the Review page until you choose.' },
-  {
-    value: 'confirm_unsure',
-    label: 'Confirm unsure books',
-    hint: 'Books that match cleanly sync on their own; the rest, and shared books, wait on the Review page.',
-  },
   { value: 'confirm_all', label: 'Confirm every book', hint: 'Every new book waits on the Review page until you choose.' },
 ]
 

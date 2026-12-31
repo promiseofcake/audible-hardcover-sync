@@ -45,7 +45,7 @@ describe('App resolve flow', () => {
 
     await waitFor(() => expect(resolveSpy).toHaveBeenCalledWith('A1', 999))
     expect(await screen.findByRole('status')).toHaveTextContent(/matched “A Court of Thorns and Roses”/i)
-    await waitFor(() => expect(screen.getByText(/No books need a manual match right now/i)).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText(/nothing to resolve/i)).toBeInTheDocument())
   })
 
   it('shows a visible error and keeps the panel open when resolveMatch fails', async () => {
@@ -99,7 +99,7 @@ describe('App resolve flow', () => {
 
     resolveConfirm()
 
-    await waitFor(() => expect(screen.getByText(/No books need a manual match right now/i)).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText(/nothing to resolve/i)).toBeInTheDocument())
   })
 })
 
@@ -127,75 +127,12 @@ describe('App navigation', () => {
     await user.click(screen.getByRole('button', { name: /save token/i }))
     await waitFor(() => expect(api.fetchStatus).toHaveBeenCalledTimes(2))
     expect(await screen.findByText(/@reader/)).toBeInTheDocument()
-    expect(screen.queryByText(/not matched yet/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/unmatched shelf/i)).not.toBeInTheDocument()
   })
 
-  it('opens on Needs you when everything is connected', async () => {
+  it('opens on Matches when everything is connected', async () => {
     vi.spyOn(api, 'fetchStatus').mockResolvedValue(connectedStatus)
     render(<App />)
-    expect(await screen.findByRole('heading', { name: 'Needs you' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Not matched yet' })).toBeInTheDocument()
-  })
-
-  it('opens Needs you from an old Matches or Editions link', async () => {
-    vi.spyOn(api, 'fetchStatus').mockResolvedValue(connectedStatus)
-    window.location.hash = '#editions'
-    render(<App />)
-    expect(await screen.findByRole('heading', { name: 'Needs you' })).toBeInTheDocument()
-    window.location.hash = ''
-  })
-})
-
-describe('Needs you page', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks()
-  })
-
-  it('says all caught up only when nothing anywhere needs you', async () => {
-    const { queueOf } = await import('./testQueueData')
-    vi.spyOn(api, 'fetchStatus').mockResolvedValue({ ...connectedStatus, waiting: 0 })
-    vi.spyOn(api, 'fetchUnmatched').mockResolvedValue([])
-    vi.spyOn(api, 'fetchImportQueue').mockResolvedValue(queueOf([]))
-    const editions = vi.spyOn(api, 'fetchMissingEditions').mockResolvedValue([
-      { asin: 'B1', title: 'Dune', author: 'Frank Herbert', hardcoverBookId: 10, hasAudiobook: false },
-    ])
-    window.location.hash = '#needs-you'
-    render(<App />)
-    expect(await screen.findByText('No books need a manual match right now.')).toBeInTheDocument()
-    await waitFor(() => expect(editions).toHaveBeenCalled())
-    expect(screen.queryByText('All caught up')).not.toBeInTheDocument()
-    window.location.hash = ''
-  })
-
-  it('shows an error, not all caught up, when the shelf fails to load', async () => {
-    const { queueOf } = await import('./testQueueData')
-    vi.spyOn(api, 'fetchStatus').mockResolvedValue({ ...connectedStatus, waiting: 0 })
-    vi.spyOn(api, 'fetchUnmatched').mockRejectedValue(new Error('server down'))
-    vi.spyOn(api, 'fetchImportQueue').mockResolvedValue(queueOf([]))
-    vi.spyOn(api, 'fetchMissingEditions').mockResolvedValue([])
-    window.location.hash = '#needs-you'
-    render(<App />)
-    expect(await screen.findByText(/Couldn't load the books waiting for a match: server down/)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
-    expect(screen.queryByText('All caught up')).not.toBeInTheDocument()
-    window.location.hash = ''
-  })
-
-  it('shows the queue panel as soon as one book is added', async () => {
-    const { queueOf } = await import('./testQueueData')
-    vi.spyOn(api, 'fetchStatus').mockResolvedValue({ ...connectedStatus, waiting: 0 })
-    vi.spyOn(api, 'fetchUnmatched').mockResolvedValue([])
-    const queued = { asin: 'B1', title: 'Dune', author: 'Frank Herbert', status: 'queued' as const, position: 1 }
-    vi.spyOn(api, 'fetchImportQueue').mockResolvedValueOnce(queueOf([])).mockResolvedValue(queueOf([queued]))
-    vi.spyOn(api, 'fetchMissingEditions').mockResolvedValue([
-      { asin: 'B1', title: 'Dune', author: 'Frank Herbert', hardcoverBookId: 10, hasAudiobook: false },
-    ])
-    vi.spyOn(api, 'importFromAudible').mockResolvedValue(queued)
-    const user = userEvent.setup()
-    window.location.hash = '#needs-you'
-    render(<App />)
-    await user.click(await screen.findByRole('button', { name: 'Add from Audible' }))
-    expect(await screen.findByRole('heading', { name: 'Importing audiobooks: 0 of 1 processed' })).toBeInTheDocument()
-    window.location.hash = ''
+    expect(await screen.findByText(/unmatched shelf/i)).toBeInTheDocument()
   })
 })

@@ -28,9 +28,6 @@ export function useDebouncedSearch(asin: string | null, initialQuery: string) {
   const [query, setQuery] = useState(initialQuery)
   const [results, setResults] = useState<SearchResultItem[]>([])
   const [loading, setLoading] = useState(false)
-  // The newest search's failure, null when it worked. Results from an
-  // earlier search are cleared, so a failure never reads as "no matches".
-  const [error, setError] = useState<string | null>(null)
   const requestID = useRef(0)
   const lastAsin = useRef<string | null>(null)
 
@@ -61,18 +58,10 @@ export function useDebouncedSearch(asin: string | null, initialQuery: string) {
     const thisRequest = ++requestID.current
     const runSearch = () => {
       setLoading(true)
-      setError(null)
       searchHardcover(asin, query)
         .then((r) => {
           if (requestID.current === thisRequest) {
             setResults(r)
-            setError(null)
-          }
-        })
-        .catch((err: unknown) => {
-          if (requestID.current === thisRequest) {
-            setResults([])
-            setError(err instanceof Error ? err.message : String(err))
           }
         })
         .finally(() => {
@@ -92,5 +81,5 @@ export function useDebouncedSearch(asin: string | null, initialQuery: string) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [asin, query, initialQuery])
 
-  return { query, setQuery, results, loading, error }
+  return { query, setQuery, results, loading }
 }

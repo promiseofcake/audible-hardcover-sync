@@ -156,8 +156,5 @@ func (s *Store) ResetSync() error {
 	if _, err := s.db.Exec(`DELETE FROM sync_state`); err != nil {
 		return fmt.Errorf("reset sync state: %w", err)
 	}
-	if _, err := s.db.Exec(`DELETE FROM book_editions; DELETE FROM pending_imports; DELETE FROM import_conflicts; DELETE FROM import_queue; DELETE FROM edition_fixes`); err != nil {
-		return fmt.Errorf("reset editions: %w", err)
-	}
 	return nil
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Status } from './types'
 import { fetchStatus } from './api'
-import NeedsYouPage from './pages/NeedsYouPage'
+import MatchesPage from './pages/MatchesPage'
 import ReviewPage from './pages/ReviewPage'
 import SetupPage from './pages/SetupPage'
 import NotificationsPage from './pages/NotificationsPage'
@@ -10,7 +10,7 @@ import ThemeToggle from './components/ThemeToggle'
 import VersionFooter from './components/VersionFooter'
 
 const tabs = [
-  { id: 'needs-you', label: 'Needs you' },
+  { id: 'matches', label: 'Matches' },
   { id: 'review', label: 'Review' },
   { id: 'setup', label: 'Setup' },
   { id: 'notifications', label: 'Notifications' },
@@ -18,12 +18,8 @@ const tabs = [
 
 type Tab = (typeof tabs)[number]['id']
 
-// Old links to Matches and Editions open Needs you, which holds both.
-const oldTabs: Record<string, Tab> = { matches: 'needs-you', editions: 'needs-you' }
-
 function tabFromHash(): Tab | null {
-  const raw = window.location.hash.replace('#', '')
-  const id = oldTabs[raw] ?? raw
+  const id = window.location.hash.replace('#', '')
   return tabs.some((t) => t.id === id) ? (id as Tab) : null
 }
 
@@ -61,13 +57,13 @@ export default function App() {
   // Decided once, on the first status load, so finishing setup doesn't jump
   // away from the Setup page.
   const [startTab, setStartTab] = useState<Tab | null>(null)
-  if (startTab === null && status !== null) setStartTab(needsSetup ? 'setup' : 'needs-you')
-  const active: Tab = tab ?? startTab ?? 'needs-you'
+  if (startTab === null && status !== null) setStartTab(needsSetup ? 'setup' : 'matches')
+  const active: Tab = tab ?? startTab ?? 'matches'
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
       <header className="flex items-center justify-between gap-3 mb-3">
-        <a href="#needs-you" className="flex items-center gap-2.5 min-w-0">
+        <a href="#matches" className="flex items-center gap-2.5 min-w-0">
           <img src="/favicon.svg" alt="" className="size-6 sm:size-7 shrink-0" />
           <span className="font-serif font-semibold text-base sm:text-lg truncate">
             audible <span className="text-muted">→</span> hardcover
@@ -75,7 +71,7 @@ export default function App() {
         </a>
         <StatusPill status={status} />
       </header>
-      <nav className="flex items-center gap-1 mb-6 sm:mb-8 border-b border-line overflow-x-auto">
+      <nav className="flex items-center gap-1 mb-6 sm:mb-8 border-b border-line">
         {tabs.map((t) => (
           <a
             key={t.id}
@@ -96,7 +92,7 @@ export default function App() {
       </nav>
 
       <main key={active} className="fade-in">
-        {active === 'needs-you' && <NeedsYouPage status={status} onSyncStarted={refresh} />}
+        {active === 'matches' && <MatchesPage status={status} onSyncStarted={refresh} />}
         {active === 'review' && <ReviewPage onChanged={refresh} />}
         {active === 'setup' && <SetupPage status={status} onChanged={refresh} />}
         {active === 'notifications' && <NotificationsPage />}

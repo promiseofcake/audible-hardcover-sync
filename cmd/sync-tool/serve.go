@@ -56,7 +56,6 @@ func runServe(ctx context.Context, cfg config.Config) error {
 		searcher = hc
 	}
 	webServer := webui.New(store, searcher).WithService(a, ctx, app.TestNotifyURL).WithVersion(version)
-	webServer.StartImportQueue(ctx)
 
 	httpServer := &http.Server{Addr: ":" + cfg.WebUIPort, Handler: webServer.Handler()}
 	go func() {
