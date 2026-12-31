@@ -77,7 +77,17 @@ Sources: the vendored `go-audible` client (`third_party/go-audible/library.go`),
 
 Not available: listening sessions, per-device sync times, explicit reset events. There is no "since" parameter for listening data.
 
-To verify live, read-only, before relying on any of it: the zone of `finished_at_timestamp` and `last_updated`; whether `last_updated` moves on a manual "mark as finished" or "mark as unfinished", or on a scrub without playback; whether progress from another device appears in the library call without opening the app; whether the batch `lastpositions` endpoint returns `last_updated` for many ASINs at once. Never treat an API timestamp as proof of listening.
+### Live check (Dec 31, read-only probe from PR #12 on a real library)
+
+236 books: 39 in progress, 104 finished.
+
+- **`last_updated` exists** for 38 of 39 in-progress books; one book at 59% has no record (`status: DoesNotExist`). Undated books need the review fallback in section 6.
+- **It is UTC in practice.** The value has no zone, but on books finished recently it falls seconds after `finished_at_timestamp`, which is UTC.
+- **The batch endpoint works.** `GET /1.0/annotations/lastpositions?asins=a,b,c` returned `{asin_last_position_heard_annots: [{asin, last_position_heard: {last_updated, position_ms, status}}]}` for 5 books in one request. Dating a library costs a handful of requests, not one per book.
+- **`finished_at_timestamp` can be a "mark as finished" time.** One book was last heard months before its finish time, and three books share finish times seconds apart. A finish time is evidence that the book was marked finished then, not that it was heard then.
+- **Many "in progress" books carry an older finish time** (finished, then restarted or reopened, with low percent). Re-listen rules must expect this shape; it is common in a family library.
+- **Position and percent disagree by up to 70 points.** `percent_complete` is not the current position (likely the furthest point), so progress writes keep using percent, and position is not a substitute.
+- With a start date of 2026-10-01, 1 of 38 dated in-progress books would sync.
 
 ## 3. Existing upstream change detection
 
@@ -139,7 +149,7 @@ Decided Dec 31: the first sync starts from a **start date** you choose. Activity
 How each book is dated against the start date:
 
 - **Finished:** `listening_status.finished_at_timestamp`, already in the library call.
-- **In progress:** the book's last-listened time, `last_position_heard.last_updated`, read once per in-progress book on the first run only. The vendored client already calls `GET /1.0/content/{asin}/metadata` for chapters; the same call with the `last_position_heard` response group should return it (seen in a captured response, not yet checked live).
+- **In progress:** the book's last-listened time, `last_position_heard.last_updated`, read on the first run only through the batch endpoint `GET /1.0/annotations/lastpositions?asins=…` (a few requests for a whole library), falling back to the per-book content metadata call. Checked live on Dec 31 (section 2).
 - **Not started:** nothing to write.
 - **No date available** (the call fails, the field is missing, or the value can't be parsed): the book is listed for review on the preview with its percent and the reason, and is not written until you include it. The run never guesses.
 
@@ -147,7 +157,7 @@ The first run is always a preview first: `sync-tool sync --since 2026-06-01 --dr
 
 Existing installs keep today's behavior: their `sync_state` is already the baseline.
 
-Before building this, one read-only live check on your library: does `last_updated` exist for in-progress books, what time zone is it in, and does it move on a manual "mark as finished" or a scrub without listening?
+Still unchecked: whether `last_updated` moves on a scrub without listening. A manual "mark as finished" sets `finished_at_timestamp` without new listening (section 2), so a finish time alone doesn't date listening.
 
 ## 7. Multi-writer policy
 
@@ -187,7 +197,7 @@ No activity window: Audible has no sessions to window. Existing installs stay on
 
 ## 11. Request cost
 
-B adds no Audible or Hardcover requests during normal syncs; it removes writes, since baseline books are never written. The first run adds one Audible request per in-progress book, once, to date it against the start date (for most libraries a few dozen). C, if ever built, adds one Audible request per changed book per sync. An import from an earlier date costs what today's first sync costs, once, on request.
+B adds no Audible or Hardcover requests during normal syncs; it removes writes, since baseline books are never written. The first run adds a few Audible requests, once, to date in-progress books through the batch endpoint. C, if ever built, adds one Audible request per changed book per sync. An import from an earlier date costs what today's first sync costs, once, on request.
 
 ## 12. Tests
 
