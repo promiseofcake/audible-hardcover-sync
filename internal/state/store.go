@@ -100,7 +100,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema + importQueueSchema + editionFixSchema + readDateFixSchema); err != nil {
+	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema + importQueueSchema + editionFixSchema + readDateFixSchema + pendingReadDatesSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
@@ -192,6 +192,9 @@ func (s *Store) Forget(asin string) error {
 		return fmt.Errorf("forget %q: %w", asin, err)
 	}
 	if _, err := s.db.Exec(`DELETE FROM edition_fixes WHERE asin = ?`, asin); err != nil {
+		return fmt.Errorf("forget %q: %w", asin, err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM pending_read_dates WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("forget %q: %w", asin, err)
 	}
 	if _, err := s.db.Exec(`DELETE FROM read_date_fixes WHERE asin = ?`, asin); err != nil {

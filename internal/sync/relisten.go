@@ -26,6 +26,13 @@ const tailReplaySeconds = 5 * 60
 // now is swapped in tests.
 var now = time.Now
 
+// CompletedListen reports whether Audible shows the book as listened to
+// the end: finished, or finished before and only replaying the last
+// minutes. Sync and Fix read dates both go by it.
+func CompletedListen(item audible.LibraryItem) bool {
+	return item.IsFinished || isTailReplay(item)
+}
+
 // isTailReplay reports whether an unfinished book was finished before and
 // is still within tailReplaySeconds of the end.
 func isTailReplay(item audible.LibraryItem) bool {
@@ -228,6 +235,7 @@ func moveStatus(ctx context.Context, d Deps, item audible.LibraryItem, status st
 		// read identified, a wrong date beats guessing and touching one of
 		// the user's past reads.
 		var err error
+		want := state.PendingReadDates{ASIN: item.ASIN, UserBookID: existing.ID, ReadID: readID, Finished: dateText(userDate), KeepStart: finishedInPlace != 0}
 		switch {
 		case readID == 0:
 			slog.Info("finish date left as Hardcover set it: no read identified", "asin", item.ASIN, "book_id", bookID)
@@ -240,6 +248,7 @@ func moveStatus(ctx context.Context, d Deps, item audible.LibraryItem, status st
 		}
 		if err != nil {
 			slog.Error("set hardcover read dates", "asin", item.ASIN, "book_id", bookID, "error", err)
+			savePendingDates(d, want, err)
 		}
 	case status == state.StatusInProgress:
 		if err := setEntryProgress(ctx, d, item, entry); err != nil {

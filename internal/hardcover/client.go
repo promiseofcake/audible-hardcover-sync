@@ -867,7 +867,7 @@ func (c *Client) InsertUserBook(ctx context.Context, bookID int64, statusID int,
 		object["rating"] = *rating
 	}
 	if userDate != nil {
-		object["user_date"] = userDate.Format("2006-01-02")
+		object["user_date"] = CalendarDate(*userDate)
 	}
 	if editionID != nil {
 		object["edition_id"] = *editionID

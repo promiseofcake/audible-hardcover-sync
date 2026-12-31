@@ -407,17 +407,45 @@ Hardcover dates a read it adds for a Read book with the day of the write,
 so books synced before this fix may show the sync day instead of when you
 finished them. **Fix read dates** on the **Needs you** page lists the reads
 the app added on books Audible shows as finished, whose dates are the sync
-day, with the dates they would get. Nothing changes until you press **Fix**.
+day, with each date as it is on Hardcover and as it would be. Nothing is
+selected or changed until you choose reads and press **Update on
+Hardcover**, at most 1,000 at a time.
 
 - The finish date becomes Audible's finish date, or none when Audible
-  has none. A start date that is the sync day is cleared: Audible has no
-  start date to put there.
+  has none. A start date that is the sync day is always removed: Audible
+  never says when a listen started.
 - Only reads the app added change. Reads you added yourself, and any date
   that isn't the sync day (one you set), are left as they are.
+- Some reads are listed under **Needs manual review** and never changed
+  here: books you started again after the app added them, books Audible
+  shows you listening to again, books whose Audible finish date is after
+  the day they were added (it may be from a later listen), and reads whose
+  start date (one you set) would come after Audible's finish date.
 - Changes run one read at a time on the import queue's worker. A read
-  whose dates changed on Hardcover after the preview is skipped.
+  whose dates changed on Hardcover after the preview, or that moved to
+  another book, is skipped. So is a read that already has the new dates
+  before the app writes them: you set them, so there is nothing to put
+  back.
 - Each change keeps the dates it replaced. **Put back** restores them,
-  unless you've changed the read's dates since.
+  unless you've changed the read's dates since. When Hardcover doesn't
+  answer whether a change landed, it shows as **Checking**: the app asks
+  again a couple of minutes later, Clear finished leaves it, and Put back
+  still works. Choosing a read again never replaces a change already made;
+  put it back first.
+- **Stop remaining changes** cancels the changes that haven't started.
+  Changes already made stay.
+
+Dates are calendar days in the container's time zone, set with `TZ` in
+its environment (for example `TZ=America/Los_Angeles`; UTC when unset).
+Audible's finish timestamp, and every date a sync or a fix writes, are
+read in that zone, so a book finished late in the evening keeps that
+day.
+
+When a sync can't set a new read's dates (Hardcover errors, or doesn't
+list the read yet), it saves the change and the next sync tries again, up
+to 10 times. It only replaces a date that is empty or the day of the
+original write, so a date you set in the meantime stays. The Fix read
+dates section shows how many are waiting.
 
 The web UI refuses import requests made by other sites' pages, so a page
 you visit can't use your token to write to Hardcover.

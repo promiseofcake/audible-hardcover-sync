@@ -9,6 +9,28 @@ import (
 
 const dateLayout = "2006-01-02"
 
+// DateZone is the time zone an instant is read in to get the calendar
+// date Hardcover stores: the server's own (the TZ setting). Every date the
+// app writes, from a sync or a fix, goes through CalendarDate, so the same
+// Audible timestamp always gives the same day. Tests may swap it.
+var DateZone = time.Local
+
+// CalendarDate is the date Hardcover stores for the instant t: its day in
+// DateZone, whatever zone t carries.
+func CalendarDate(t time.Time) string {
+	return t.In(DateZone).Format(dateLayout)
+}
+
+// WriteDays are the dates a write made at t can leave on Hardcover when
+// Hardcover picks the date itself: t's day in UTC and in DateZone.
+func WriteDays(t time.Time) []string {
+	utc, local := t.UTC().Format(dateLayout), CalendarDate(t)
+	if utc == local {
+		return []string{utc}
+	}
+	return []string{utc, local}
+}
+
 // StartRead opens a new read on a user_book for a re-listen, starting on
 // startedAt at progress p, and returns its id.
 //
@@ -17,7 +39,7 @@ const dateLayout = "2006-01-02"
 // StartRead adopts any open read (no finish date) that started on or after
 // startedAt's date.
 func (c *Client) StartRead(ctx context.Context, userBookID int64, startedAt time.Time, p Progress) (int64, error) {
-	day := startedAt.Format(dateLayout)
+	day := CalendarDate(startedAt)
 
 	var found struct {
 		Reads []struct {
@@ -66,7 +88,7 @@ func (c *Client) UpdateReadProgress(ctx context.Context, readID int64, p Progres
 // FinishRead sets a read's finish date. Hardcover then fills its progress
 // and bumps the user_book's read_count and last_read_date itself.
 func (c *Client) FinishRead(ctx context.Context, readID int64, finishedAt time.Time) error {
-	return c.updateRead(ctx, readID, map[string]any{"finished_at": finishedAt.Format(dateLayout)})
+	return c.updateRead(ctx, readID, map[string]any{"finished_at": CalendarDate(finishedAt)})
 }
 
 func (c *Client) updateRead(ctx context.Context, readID int64, object map[string]any) error {
@@ -146,7 +168,7 @@ func (c *Client) UpdateUserBookStatus(ctx context.Context, userBookID int64, sta
 		object["rating"] = *rating
 	}
 	if userDate != nil {
-		object["user_date"] = userDate.Format(dateLayout)
+		object["user_date"] = CalendarDate(*userDate)
 	}
 	if editionID != nil {
 		object["edition_id"] = *editionID
@@ -196,7 +218,7 @@ func dateOrNil(t *time.Time) any {
 	if t == nil {
 		return nil
 	}
-	return t.Format(dateLayout)
+	return CalendarDate(*t)
 }
 
 func stringOrNil(s string) any {

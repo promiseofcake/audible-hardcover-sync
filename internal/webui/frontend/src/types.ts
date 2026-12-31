@@ -183,6 +183,9 @@ export interface EditionFixResult {
   skipped: number
 }
 
+// ReadDateChange names one change a fix makes to a read.
+export type ReadDateChange = 'correct_finish' | 'add_finish' | 'remove_start' | 'remove_finish'
+
 // ReadDateFix is a read the app added whose dates Fix read dates would
 // change, or has changed. Dates are YYYY-MM-DD, '' for none.
 export interface ReadDateFix {
@@ -196,12 +199,27 @@ export interface ReadDateFix {
   finished: string
   newStarted: string
   newFinished: string
-  status?: 'queued' | 'running' | 'done' | 'skipped' | 'failed' | 'restored'
+  changes?: ReadDateChange[]
+  status?: 'queued' | 'running' | 'done' | 'unverified' | 'skipped' | 'failed' | 'restored'
   message?: string
+}
+
+// ReadDateReview is a read Fix read dates won't change on its own.
+export interface ReadDateReview {
+  readId: number
+  asin: string
+  title: string
+  author: string
+  slug?: string
+  started: string
+  finished: string
+  audibleFinished: string
+  reason: string
 }
 
 export interface ReadDatePreview {
   reads: ReadDateFix[]
+  review: ReadDateReview[]
   batchLimit: number
 }
 
@@ -210,7 +228,9 @@ export interface ReadDateFixes {
   queued: number
   running: number
   done: number
+  unverified: number
   skipped: number
   failed: number
   restored: number
+  pendingSync: number
 }

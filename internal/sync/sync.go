@@ -40,6 +40,8 @@ type HardcoverClient interface {
 	SetReadDates(ctx context.Context, readID int64, startedAt, finishedAt *time.Time) error
 	UpdateUserBookStatus(ctx context.Context, userBookID int64, statusID int, rating *int, userDate *time.Time, editionID *int64) (hardcover.Entry, error)
 	ReadIDs(ctx context.Context, userBookID int64) ([]int64, error)
+	ReadDatesFor(ctx context.Context, readIDs []int64) (map[int64]hardcover.ReadDates, error)
+	SetReadDateStrings(ctx context.Context, readID int64, startedAt, finishedAt string) error
 }
 
 // Notifier delivers a notification for library items that could not be
@@ -150,6 +152,8 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 	if err != nil {
 		return result, fmt.Errorf("fetch hardcover user books: %w", err)
 	}
+
+	retryPendingDates(ctx, d)
 
 	var newlyUnmatched []state.BookState
 	lookups, searches := maxEditionLookups, maxExtraSearches
@@ -321,16 +325,23 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 		// response (a lookup can still miss it): no start, since Audible
 		// doesn't say when listening began, and Audible's finish date, or
 		// none when Audible has none (e.g. "mark as finished" partway
-		// through). Never the sync day. A failure here is only logged.
+		// through). Never the sync day. A failure is saved, and the next
+		// sync tries again; so is a read the response didn't list.
 		if status == state.StatusFinished {
+			want := state.PendingReadDates{ASIN: item.ASIN, UserBookID: entry.ID, Finished: dateText(userDate)}
 			var err error
-			if readID := newestRead(entry.ReadIDs()); readID != 0 {
+			switch readID := newestRead(entry.ReadIDs()); {
+			case readID != 0:
+				want.ReadID = readID
 				err = d.Hardcover.SetReadDates(ctx, readID, nil, userDate)
-			} else if userDate == nil {
+			case userDate == nil:
 				err = d.Hardcover.ClearFinishDate(ctx, entry.ID)
+			default:
+				err = errors.New("the new entry's read wasn't listed")
 			}
 			if err != nil {
 				slog.Error("set hardcover read dates", "asin", item.ASIN, "book_id", bookID, "error", err)
+				savePendingDates(d, want, err)
 			}
 		}
 
@@ -382,7 +393,7 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 
 func desiredStatus(item audible.LibraryItem) (status state.Status, statusID int, ok bool) {
 	switch {
-	case item.IsFinished, isTailReplay(item):
+	case CompletedListen(item):
 		return state.StatusFinished, hardcover.StatusRead, true
 	case item.PercentComplete > 0:
 		return state.StatusInProgress, hardcover.StatusCurrentlyReading, true

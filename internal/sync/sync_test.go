@@ -70,6 +70,11 @@ type fakeHardcover struct {
 	// datedReads records SetReadDates by read id: start and finish as
 	// YYYY-MM-DD, "" for none.
 	datedReads map[int64][2]string
+	datesErr   error // returned by SetReadDates when set
+	// readDates is what ReadDatesFor returns; setDates records
+	// SetReadDateStrings (and updates readDates).
+	readDates map[int64]hardcover.ReadDates
+	setDates  map[int64][2]string
 	// finishInPlace makes a move to Read finish the entry's open read
 	// instead of adding one, as Hardcover did live on 2026-11-08.
 	finishInPlace  bool
@@ -332,7 +337,34 @@ func (f *fakeHardcover) ClearReadFinishDate(ctx context.Context, readID int64) e
 	return nil
 }
 
+func (f *fakeHardcover) ReadDatesFor(ctx context.Context, readIDs []int64) (map[int64]hardcover.ReadDates, error) {
+	out := map[int64]hardcover.ReadDates{}
+	for _, id := range readIDs {
+		if r, ok := f.readDates[id]; ok {
+			out[id] = r
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeHardcover) SetReadDateStrings(ctx context.Context, readID int64, startedAt, finishedAt string) error {
+	if f.datesErr != nil {
+		return f.datesErr
+	}
+	if f.setDates == nil {
+		f.setDates = map[int64][2]string{}
+	}
+	f.setDates[readID] = [2]string{startedAt, finishedAt}
+	r := f.readDates[readID]
+	r.StartedAt, r.FinishedAt = startedAt, finishedAt
+	f.readDates[readID] = r
+	return nil
+}
+
 func (f *fakeHardcover) SetReadDates(ctx context.Context, readID int64, startedAt, finishedAt *time.Time) error {
+	if f.datesErr != nil {
+		return f.datesErr
+	}
 	if f.datedReads == nil {
 		f.datedReads = map[int64][2]string{}
 	}
