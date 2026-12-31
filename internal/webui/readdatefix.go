@@ -558,7 +558,9 @@ func (s *Server) handlePutBackReadDates(w http.ResponseWriter, r *http.Request) 
 			c, ok := m[id]
 			return c, ok, err
 		}
-		isPrev := func(c hardcover.ReadDates) bool { return c.StartedAt == f.PrevStarted && c.FinishedAt == f.PrevFinished }
+		isPrev := func(c hardcover.ReadDates) bool {
+			return c.StartedAt == f.PrevStarted && c.FinishedAt == f.PrevFinished
+		}
 		cur, ok, err := read()
 		switch {
 		case err != nil:

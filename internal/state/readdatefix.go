@@ -50,7 +50,7 @@ type ReadDateFix struct {
 	// be put back) from the user's (skipped, nothing to put back).
 	WriteAttempted bool
 	QueuedAt       time.Time
-	UpdatedAt    time.Time
+	UpdatedAt      time.Time
 }
 
 const readDateFixSchema = `
