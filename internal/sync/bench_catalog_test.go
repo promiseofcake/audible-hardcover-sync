@@ -53,6 +53,10 @@ type benchCatalog struct {
 	// Search maps an exact query string to the book ids Hardcover returned,
 	// in order. A query with no entry returns no hits.
 	Search map[string][]int64 `json:"search"`
+	// FailOn makes the fake answer these lookups with an error, to check
+	// that a failed lookup is never scored as a deliberate abstention:
+	// "search", "identifiers" (editions and Audible links) or "books".
+	FailOn []string `json:"fail_on,omitempty"`
 }
 
 func formatID(f string) int {
@@ -151,6 +155,10 @@ func (s *benchServer) serve(w http.ResponseWriter, r *http.Request) {
 
 	c, v, q := s.catalog, req.Variables, req.Query
 	data := map[string]any{}
+	if kind := lookupKind(q); kind != "" && slices.Contains(c.FailOn, kind) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []any{map[string]any{"message": "bench: injected " + kind + " failure"}}})
+		return
+	}
 	switch {
 	case strings.HasPrefix(strings.TrimSpace(q), "mutation"):
 		s.fail(w, "the benchmark refuses mutations")
@@ -236,6 +244,19 @@ func (s *benchServer) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+}
+
+// lookupKind names the kind of lookup q is, for FailOn.
+func lookupKind(q string) string {
+	switch {
+	case strings.Contains(q, "search("):
+		return "search"
+	case strings.Contains(q, "editions(") || strings.Contains(q, "book_mappings("):
+		return "identifiers"
+	case strings.Contains(q, "books("):
+		return "books"
+	}
+	return ""
 }
 
 func (s *benchServer) fail(w http.ResponseWriter, msg string) {

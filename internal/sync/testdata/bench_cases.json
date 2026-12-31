@@ -43,7 +43,8 @@
    "expect": {
     "book": 1,
     "edition": 11
-   }
+   },
+   "ci": true
   },
   {
    "name": "ASIN on a second audiobook edition",
@@ -87,7 +88,8 @@
    "expect": {
     "book": 2,
     "edition": 22
-   }
+   },
+   "ci": true
   },
   {
    "name": "ASIN only as an Audible link",
@@ -181,7 +183,8 @@
    "expect": {
     "book": 4,
     "edition": 42
-   }
+   },
+   "ci": true
   },
   {
    "name": "Identifiers point at different books",
@@ -238,7 +241,8 @@
    },
    "expect": {
     "ambiguous": true
-   }
+   },
+   "ci": true
   },
   {
    "name": "Only result is the sequel",
@@ -280,7 +284,8 @@
    },
    "expect": {
     "no_match": true
-   }
+   },
+   "ci": true
   },
   {
    "name": "Only result is another book in the series",
@@ -451,7 +456,8 @@
    "expect": {
     "book": 101,
     "edition": 1011
-   }
+   },
+   "ci": true
   },
   {
    "name": "Filed under another book",
@@ -562,6 +568,53 @@
     "book": 122,
     "edition": 1221
    }
+  },
+  {
+   "name": "Search fails on a book that has no match",
+   "notes": "Injected failure on an expected abstention: an empty match from an error must not score as correctly left for review.",
+   "audible": {
+    "asin": "B00B7NPRY8",
+    "title": "Dune",
+    "author": "Frank Herbert"
+   },
+   "catalog": {
+    "books": [
+     {
+      "id": 61,
+      "title": "Dune Messiah",
+      "authors": [
+       "Frank Herbert"
+      ],
+      "slug": "dune-messiah",
+      "default_audio": 611
+     }
+    ],
+    "editions": [
+     {
+      "id": 611,
+      "book_id": 61,
+      "format": "audio",
+      "audio_seconds": 36000
+     }
+    ],
+    "mappings": [],
+    "search": {
+     "Dune": [
+      61
+     ],
+     "Dune Frank Herbert": [
+      61
+     ]
+    },
+    "fail_on": [
+     "search"
+    ]
+   },
+   "expect": {
+    "no_match": true,
+    "error": true
+   },
+   "ci": true
   }
  ]
 }
