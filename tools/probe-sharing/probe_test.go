@@ -20,8 +20,18 @@ func (f *fakeAudible) GetRaw(_ context.Context, path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.Path != "/1.0/library" {
-		return []byte(`{"collections":[{"collection_id":"c1","is_shared":true}]}`), nil
+	switch u.Path {
+	case "/1.0/library":
+	case "/1.0/collections":
+		return []byte(`{"collections":[{"collection_id":"c1","name":"Kids stuff","child_safe":true,"shared_with":[{"profile_id":"amzn1.account.ABCDEF123456"}]},{"collection_id":"c2","child_safe":false}]}`), nil
+	case "/1.0/collections/c1/items":
+		return []byte(`{"items":[{"asin":"KID1"},{"asin":"KID2"}]}`), nil
+	case "/1.0/collections/c2/items":
+		return []byte(`{"items":[{"asin":"OWN1"}]}`), nil
+	case "/1.0/library/collections":
+		return nil, errors.New("API error (status 404)")
+	default:
+		return []byte(`{"customer":{"sample":"https://m.media-amazon.com/x.jpg","plan":"Premium"}}`), nil
 	}
 	groups := strings.Split(u.Query().Get("response_groups"), ",")
 	has := map[string]bool{}
@@ -91,10 +101,31 @@ func TestRun_FindsSeparatingField(t *testing.T) {
 			t.Errorf("report lacks %q:\n%s", want, got)
 		}
 	}
+	for _, want := range []string{
+		"collection 1: child_safe=true; collection_id (1); name (1); shared_with[].profile_id (1)",
+		"/1.0/collections/{id}/items: 2 books, 2 of the 2 picked (library 6)",
+		"/1.0/collections/{id}/items: 1 books, 0 of the 2 picked (library 6)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report lacks %q:\n%s", want, got)
+		}
+	}
+	for _, leak := range []string{"Kids stuff", "amzn1", "media-amazon", "c1/"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("report leaks %q:\n%s", leak, got)
+		}
+	}
+	readWithSharing := false
 	for _, path := range fa.paths {
 		if strings.Contains(path, "ws4v,") {
 			t.Errorf("library read used a rejected group: %s", path)
 		}
+		if strings.Contains(path, "num_results=50") && strings.Contains(path, "sharing") {
+			readWithSharing = true
+		}
+	}
+	if !readWithSharing {
+		t.Error("the full library read left out the accepted guessed group")
 	}
 }
 
@@ -112,6 +143,19 @@ func TestRun_PicksBooksByTitle(t *testing.T) {
 	for _, want := range []string{`"secret title 0": 1 books`, "kids.is_shared = true: 2 of 2 given books, 0 of 4 others"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("report lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestMaskValue(t *testing.T) {
+	for _, v := range []string{"https://a.b/c", "amzn1.thing", "B0ABCDEFGHIJ", "x|www.example"} {
+		if maskValue(v) != "(hidden)" {
+			t.Errorf("maskValue(%q) = %q", v, maskValue(v))
+		}
+	}
+	for _, v := range []string{"true", "Purchase", "AudioPart|Sharing", "Premium Plus", "AudibleComplimentaryOriginal"} {
+		if maskValue(v) != v {
+			t.Errorf("maskValue(%q) = %q", v, maskValue(v))
 		}
 	}
 }

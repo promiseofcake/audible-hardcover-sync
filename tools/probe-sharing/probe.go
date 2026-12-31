@@ -105,7 +105,7 @@ func (p *prober) run(ctx context.Context, opt options) error {
 	if len(accepted) == 0 {
 		return errors.New("Audible accepted none of the documented response groups")
 	}
-	// A guessed group that adds fields joins the full read, so the
+	// A guessed group Audible accepts joins the full read, so the
 	// comparison below covers its fields too.
 	accepted = append(accepted, useful...)
 
@@ -148,8 +148,129 @@ func (p *prober) run(ctx context.Context, opt options) error {
 		fmt.Fprintln(p.out, "\nNo -asins or -titles given: run again with a few books you shared with a kids profile to see what sets them apart.")
 	}
 
+	picked := map[string]bool{}
+	for _, a := range dedupe(asins) {
+		picked[a] = true
+	}
+	p.collections(ctx, picked, len(items))
 	p.otherEndpoints(ctx)
 	return nil
+}
+
+// collections lists the account's collections without names or IDs: for
+// each, its low-cardinality fields and how many of its books are among
+// the picked ones, so a collection that holds the kids-profile share
+// stands out.
+func (p *prober) collections(ctx context.Context, picked map[string]bool, libSize int) {
+	fmt.Fprintln(p.out, "\n== Collections")
+	for _, list := range []string{"/1.0/collections", "/1.0/library/collections"} {
+		body, err := p.get(ctx, list)
+		if err != nil {
+			fmt.Fprintf(p.out, "%s: %s\n", list, shortErr(err))
+			continue
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(body, &resp); err != nil {
+			fmt.Fprintf(p.out, "%s: not JSON\n", list)
+			continue
+		}
+		var cols []map[string]any
+		for _, v := range resp {
+			if arr, ok := v.([]any); ok {
+				for _, c := range arr {
+					if m, ok := c.(map[string]any); ok {
+						cols = append(cols, m)
+					}
+				}
+			}
+		}
+		fmt.Fprintf(p.out, "%s: %d collections\n", list, len(cols))
+		for i, c := range cols {
+			f := map[string][]string{}
+			flatten("", c, f)
+			var fields []string
+			for _, k := range sortedKeys(f) {
+				switch {
+				case !showValues(k):
+					fields = append(fields, fmt.Sprintf("%s (%d)", k, len(f[k])))
+				default:
+					fields = append(fields, fmt.Sprintf("%s=%s", k, maskValue(bookValue(f, k))))
+				}
+			}
+			fmt.Fprintf(p.out, "  collection %d: %s\n", i+1, strings.Join(fields, "; "))
+			id := collectionID(c)
+			if id == "" {
+				fmt.Fprintln(p.out, "    no collection id field, members not read")
+				continue
+			}
+			p.members(ctx, list, id, picked, libSize)
+		}
+	}
+}
+
+// members reads one collection's books and counts how many are picked.
+func (p *prober) members(ctx context.Context, list, id string, picked map[string]bool, libSize int) {
+	esc := url.PathEscape(id)
+	paths := []string{list + "/" + esc + "/items", list + "/" + esc + "/products"}
+	for _, path := range paths {
+		body, err := p.get(ctx, path)
+		if err != nil {
+			fmt.Fprintf(p.out, "    %s: %s\n", strings.Replace(path, esc, "{id}", 1), shortErr(err))
+			continue
+		}
+		var v any
+		if json.Unmarshal(body, &v) != nil {
+			fmt.Fprintf(p.out, "    %s: not JSON\n", strings.Replace(path, esc, "{id}", 1))
+			continue
+		}
+		found := map[string]bool{}
+		collectASINs(v, found)
+		in := 0
+		for a := range found {
+			if picked[a] {
+				in++
+			}
+		}
+		fmt.Fprintf(p.out, "    %s: %d books, %d of the %d picked (library %d)\n",
+			strings.Replace(path, esc, "{id}", 1), len(found), in, len(picked), libSize)
+		return
+	}
+}
+
+func collectionID(c map[string]any) string {
+	for _, k := range []string{"collection_id", "id"} {
+		if s, ok := c[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// collectASINs finds every "asin" string anywhere in v.
+func collectASINs(v any, out map[string]bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, c := range t {
+			if s, ok := c.(string); ok && strings.EqualFold(k, "asin") {
+				out[strings.ToUpper(s)] = true
+				continue
+			}
+			collectASINs(c, out)
+		}
+	case []any:
+		for _, c := range t {
+			collectASINs(c, out)
+		}
+	}
+}
+
+func sortedKeys(m map[string][]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // checkGroups asks for one book with each documented group, then each
@@ -189,9 +310,9 @@ func (p *prober) checkGroups(ctx context.Context) (accepted, useful, extraKeys [
 			}
 		}
 		sort.Strings(added)
-		if len(added) > 0 {
-			useful = append(useful, g)
-		}
+		// Accepted at all: it joins the full read, since five books may
+		// simply hold none of what it adds.
+		useful = append(useful, g)
 		if len(added) == 0 {
 			fmt.Fprintf(p.out, "Guessed %-16s accepted, adds nothing\n", g)
 		} else {
@@ -237,7 +358,6 @@ func (p *prober) library(ctx context.Context, groups []string) ([]map[string]any
 func (p *prober) otherEndpoints(ctx context.Context) {
 	fmt.Fprintln(p.out, "\n== Other endpoints (field paths only)")
 	for _, path := range []string{
-		"/1.0/collections",
 		"/1.0/account/information?response_groups=" + url.QueryEscape("customer_segments,directed_ids,subscription_details"),
 		"/1.0/customer/information?response_groups=" + url.QueryEscape("customer_segment,migration_details"),
 	} {
@@ -320,6 +440,25 @@ var private = regexp.MustCompile(`(?i)(title|name|summary|desc|url|link|image|as
 
 func showValues(path string) bool { return !private.MatchString(path) }
 
+// linkLike matches values that look like links; idLike, together with a
+// digit, values that look like identifiers.
+var (
+	linkLike = regexp.MustCompile(`(?i)(://|www\.|\.com|\.net|amzn)`)
+	idLike   = regexp.MustCompile(`^[A-Za-z0-9_\-+/=.]{12,}$`)
+	digit    = regexp.MustCompile(`[0-9]`)
+)
+
+// maskValue hides a value that looks like a link or an identifier, even
+// on a path showValues lets through.
+func maskValue(v string) string {
+	for _, part := range strings.Split(v, "|") {
+		if linkLike.MatchString(part) || idLike.MatchString(part) && digit.MatchString(part) {
+			return "(hidden)"
+		}
+	}
+	return v
+}
+
 // bookValue is one book's value at a path, joined when an array holds
 // several, or "(absent)".
 func bookValue(f map[string][]string, path string) string {
@@ -380,7 +519,7 @@ func formatCounts(counts map[string]int) string {
 	})
 	parts := make([]string, len(keys))
 	for i, k := range keys {
-		v := k
+		v := maskValue(k)
 		if len(v) > 40 {
 			v = v[:40] + "…"
 		}
@@ -431,7 +570,7 @@ func writeDiff(w io.Writer, flat map[string]map[string][]string, asins []string)
 		if i == 20 {
 			break
 		}
-		v := c.value
+		v := maskValue(c.value)
 		if !showValues(c.path) {
 			v = "(hidden)"
 		}
