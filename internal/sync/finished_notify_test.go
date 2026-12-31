@@ -75,7 +75,9 @@ func TestRun_QueuesFinishedBooks(t *testing.T) {
 		{name: "moved up from Want to Read", item: finishedItem(1), existing: entry(hardcover.StatusWantToRead), want: true},
 		{name: "moved from Currently Reading", item: finishedItem(1), existing: entry(hardcover.StatusCurrentlyReading), want: true},
 		{name: "re-listen finished", item: finishedItem(1), existing: entry(hardcover.StatusRead), prior: relisten,
-			setup: func(f *fakeHardcover) { f.reads[450] = &fakeRead{userBookID: 200} }, want: true},
+			setup: func(f *fakeHardcover) {
+				f.reads[450] = &fakeRead{userBookID: 200, startedAt: finishedNow.AddDate(0, 0, -30)}
+			}, want: true},
 		{name: "re-listen closed elsewhere", item: finishedItem(1), existing: entry(hardcover.StatusRead), prior: relisten},
 		{name: "already Read", item: finishedItem(1), existing: entry(hardcover.StatusRead)},
 		{name: "Did Not Finish", item: finishedItem(1), existing: entry(hardcover.StatusDidNotFinish)},

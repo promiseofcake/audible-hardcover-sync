@@ -92,6 +92,7 @@ type Result struct {
 	Skipped   int // Not wanted, or shared under skip_shared
 	Held      int // activity the sync couldn't place, left for a person
 	Baseline  int // first seen with activity before the start date
+	Deferred  int // changed, but its listening date couldn't be looked up: retried next sync
 }
 
 // Run performs one sync pass: for each Audible library item, it computes
@@ -133,12 +134,18 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 	runStart := now().Add(-time.Second)
 
 	// Date the books whose state changed (one request per few dozen).
-	deferred := dateChanged(ctx, d, items)
+	// Books whose lookup failed wait for the next sync, untouched.
+	undatable := dateChanged(ctx, d, items)
 
 	for _, item := range items {
 		status, statusID, ok := desiredStatus(item)
 		if !ok {
 			continue // not started yet — nothing to sync
+		}
+
+		if undatable[item.ASIN] {
+			result.Deferred++
+			continue
 		}
 
 		prior, err := d.Store.Get(item.ASIN)
@@ -147,12 +154,11 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			result.Errored++
 			continue
 		}
-		if deferred[item.ASIN] {
-			// Leave both the snapshot and its evidence untouched for retry.
-			result.Errored++
-			continue
+		// Unchanged baselines aren't looked up again. Use the saved listen
+		// for both cutoff eligibility and the eventual Hardcover write.
+		if baselineOnly(prior) && !changedSince(item, status, prior) && item.LastListened == nil {
+			item.LastListened = prior.LastListenedAt
 		}
-		replay := importBaseline(prior, d.StartDate)
 		// Evidence is kept whatever happens to the book next, so a skip,
 		// a review or a restart never loses a completion or a reset.
 		if prior != nil {
@@ -181,14 +187,25 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			continue
 		}
 
-		if prior == nil && startDateBaseline(d, item, status) {
-			if bs, _ := d.Store.Get(item.ASIN); bs != nil && bs.BaselineAt != nil {
-				result.Baseline++
+		importing := false
+		if prior == nil || baselineOnly(prior) {
+			handled, recorded := startDateBaseline(d, item, status, prior)
+			if handled {
+				if recorded {
+					result.Baseline++
+				}
+				continue
 			}
-			continue
+			// A baseline now on or after the start date syncs once.
+			importing = prior != nil
 		}
 
-		if !replay && prior != nil && !prior.Unmatched && prior.Status == status && !progressedSince(item, status, prior) {
+		// A recorded restart begins a new cycle. Its first progress can
+		// be lower than the high-water mark from the previous cycle.
+		restarting := prior != nil && prior.ResetSeenAt != nil && prior.RelistenReadID == nil &&
+			prior.HardcoverBookID != nil && userBooks[*prior.HardcoverBookID].StatusID == hardcover.StatusRead &&
+			status == state.StatusInProgress && item.PercentComplete > relistenRestartPercent
+		if !importing && !restarting && prior != nil && !prior.Unmatched && prior.Status == status && !progressedSince(item, status, prior) {
 			if prior.HardcoverBookID != nil {
 				markSynced(d, item, rb)
 			}

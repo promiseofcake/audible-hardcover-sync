@@ -18,8 +18,11 @@ type fakeAudible struct {
 	items    []audible.LibraryItem
 	fetchErr error
 	// lastListened, when set, makes the fake a LastListener: it answers
-	// with these times, and records the ASINs asked for.
+	// with these times, and records the ASINs asked for. ASINs in
+	// unanswered are left out of the answer, as a failed batch would be,
+	// and listenErr is returned with it.
 	lastListened map[string]time.Time
+	unanswered   map[string]bool
 	listenErr    error
 	asked        [][]string
 }
@@ -27,13 +30,18 @@ type fakeAudible struct {
 // datedAudible is a fakeAudible that can date books.
 type datedAudible struct{ *fakeAudible }
 
-func (f datedAudible) LastListened(_ context.Context, asins []string) (map[string]time.Time, error) {
+func (f datedAudible) LastPositions(_ context.Context, asins []string) (map[string]audible.LastPosition, error) {
 	f.asked = append(f.asked, asins)
-	out := map[string]time.Time{}
+	out := map[string]audible.LastPosition{}
 	for _, a := range asins {
-		if t, ok := f.lastListened[a]; ok {
-			out[a] = t
+		if f.unanswered[a] {
+			continue
 		}
+		p := audible.LastPosition{Status: "DoesNotExist"}
+		if t, ok := f.lastListened[a]; ok {
+			p = audible.LastPosition{Status: "Exists", LastUpdated: &t}
+		}
+		out[a] = p
 	}
 	return out, f.listenErr
 }
@@ -178,10 +186,11 @@ func (f *fakeHardcover) read(id, userBookID int64) hardcover.Read {
 	}
 	if o, ok := f.reads[id]; ok {
 		r.Finished = o.finishedAt != nil
-		if !o.startedAt.IsZero() {
-			r.StartedAt = &o.startedAt
-		}
 		r.Progress = hardcover.ReadProgress{Seconds: o.progressSeconds, Pages: o.progressPages, Percent: o.percent}
+		if !o.startedAt.IsZero() {
+			day := dayOf(o.startedAt) // Hardcover keeps a start day, not a time
+			r.StartedAt = &day
+		}
 	}
 	return r
 }

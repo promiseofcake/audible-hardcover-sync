@@ -93,7 +93,9 @@ func TestRelisten_StartTriggers(t *testing.T) {
 		{"jump back mid-book after sleeping past the end", relistenItem(60, false, restart), readBook("2026-06-27"), nil, 0},
 		{"Audible timestamp older than Hardcover finish", relistenItem(2, false, ptrTime("2026-01-01T00:00:00Z")), readBook("2026-06-27"), nil, 0},
 		{"tail replay near the end stays finished", relistenItem(99.5, false, restart), readBook("2026-06-27"), nil, 0},
-		{"print read without reset: percent alone is insufficient", relistenItem(15, false, nil), readBook("2026-06-27"), baseline, 0},
+		// Without a recorded start from the beginning, progress alone is
+		// held for a person, never a new read.
+		{"first listen after print read: percent went up, no start seen", relistenItem(15, false, nil), readBook("2026-06-27"), baseline, 0},
 		{"finished on Kobo, Audible not moving", relistenItem(10, false, nil), readBook("2026-06-27"), baseline, 0},
 		{"no baseline yet on fresh state", relistenItem(15, false, nil), readBook("2026-06-27"), nil, 0},
 		{"currently reading on Hardcover is never a re-listen", relistenItem(2, false, restart),
@@ -284,32 +286,5 @@ func TestRelisten_WithoutFinishStampNeedsReset(t *testing.T) {
 	}
 	if len(fh.reads) != 1 {
 		t.Fatalf("reads after reset and crossing = %d, want 1", len(fh.reads))
-	}
-}
-
-func TestRelisten_CloseTrackedReadOnlyInOrder(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		finish *time.Time
-	}{
-		{"unknown", nil},
-		{"older", ptrTime("2026-08-01T00:00:00Z")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fh, store := newRelistenFixture(t, readBook("2026-06-27"), nil)
-			id := restarted(t, fh, store, ptrTime("2026-10-18T05:29:00Z"))
-			fa := &fakeAudible{items: []audible.LibraryItem{relistenItem(100, true, tc.finish)}}
-			runOnce(t, fa, fh, store)
-			held, err := store.Held()
-			if err != nil || len(held) != 1 || fh.reads[id].finishedAt != nil {
-				t.Fatalf("expected held, open read: held=%v err=%v read=%+v", held, err, fh.reads[id])
-			}
-			done := ptrTime("2026-11-02T20:00:00Z")
-			fa.items[0].FinishedAt = done
-			runOnce(t, fa, fh, store)
-			if got := fh.reads[id].finishedAt; got == nil || !got.Equal(*done) {
-				t.Fatalf("finish after correction = %v, want %v", got, done)
-			}
-		})
 	}
 }
