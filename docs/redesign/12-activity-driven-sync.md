@@ -84,7 +84,7 @@ Not available: listening sessions, per-device sync times, explicit reset events.
 - **`last_updated` exists** for 38 of 39 in-progress books; one book at 59% has no record (`status: DoesNotExist`). Undated books need the review fallback in section 6.
 - **It is UTC in practice.** The value has no zone, but on books finished recently it falls seconds after `finished_at_timestamp`, which is UTC.
 - **The batch endpoint works.** `GET /1.0/annotations/lastpositions?asins=a,b,c` returned `{asin_last_position_heard_annots: [{asin, last_position_heard: {last_updated, position_ms, status}}]}` for 5 books in one request. Dating a library costs a handful of requests, not one per book.
-- **`finished_at_timestamp` can be a "mark as finished" time.** One book was last heard months before its finish time, and three books share finish times seconds apart. A finish time is evidence that the book was marked finished then, not that it was heard then.
+- **`finished_at_timestamp` can be a "mark as finished" time.** One book was last heard months before its finish time, and three books share finish times seconds apart. The owner confirmed the pattern: he listens to about 99% (the credits are left), and marks books finished later, sometimes several at once. So the finish time is when the book was marked, and the last-listened time is when the listening actually ended. Some of these books still report `is_finished: false` at 98-99%.
 - **Many "in progress" books carry an older finish time** (finished, then restarted or reopened, with low percent). Re-listen rules must expect this shape; it is common in a family library.
 - **Position and percent disagree by up to 70 points.** `percent_complete` is not the current position (likely the furthest point), so progress writes keep using percent, and position is not a substitute.
 - With a start date of 2026-10-01, 1 of 38 dated in-progress books would sync.
@@ -119,8 +119,8 @@ Per book, each sync. `S` is the last synced state (what this app last confirmed 
 2. **`O` equals `S`:** no write. Hardcover may have moved on; never restore our old view.
 3. **Progress up (`O.percent > S.percent`):** write `O` to `H`'s open read only if it is above the progress just read from `H` (`H.read.progress`). The guarantee is scoped to that observation; see section 7 for what remains.
 4. **Progress down, not finished:** a reset or a seek back; the two can't be told apart (80% → 65% → 66% may be a seek). Record `O` as the new `S`, no write. Later rises write only under rule 3, so nothing on Hardcover goes backwards.
-5. **Newly finished** (`O.finished` and not `S.finished`, or `O.finishedAt` newer than `S.finishedAt`): close `H`'s open read only when the order is known:
-   - the read started before `O.finishedAt` → close it with that date;
+5. **Newly finished** (`O.finished` and not `S.finished`, or `O.finishedAt` newer than `S.finishedAt`). The **finish date** is the last-listened time when that is earlier than `O.finishedAt` and the book was at 95% or more (listened to the end, marked finished later); otherwise `O.finishedAt`. A book at 95% or more with a finish stamp counts as finished even when Audible reports `is_finished: false` (upstream's tail rule, widened from "within 5 minutes of the end"). Close `H`'s open read only when the order is known:
+   - the read started before the finish date → close it with that date;
    - the read started after it → leave `H` alone; list "finished on Audible, still reading elsewhere";
    - the read has no start date, or `O.finishedAt` is missing → order unknown → **review**, no write, unless the action log shows this app opened that read (then it is ours to close).
    - no open read and `H` is Want to Read or absent → today's rules (promote or insert with Audible's date).
@@ -210,6 +210,7 @@ Plan-level tests (design doc recommendation 4), with user-book state in the benc
 - an intentional skip consumes the change; a review item doesn't;
 - old completion vs newer open read; newly observed completion;
 - completion with no start date on the open read; completion with no Audible finish time; both missing; the read opened by this app (closes);
+- listened to 99% in May, marked finished Dec 1: finish date is May (the last-listened time), and the read is ordered against May; several books marked finished seconds apart each keep their own listening date; a book marked finished at 40% keeps the mark date;
 - drop 80% → 65% → 66% (no write); finished book reset to 5% then 12% (reopen); finished book at 65% (review, no reopen);
 - second finish on Audible newer than Hardcover's last finish (reopen and finish);
 - manual edition kept; another app advanced progress;
