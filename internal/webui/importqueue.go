@@ -53,6 +53,11 @@ func (s *Server) StartImportQueue(ctx context.Context) {
 	} else if n > 0 {
 		slog.Info("checking imports sent earlier", "count", n)
 	}
+	if n, err := s.store.RequeueRunningEditionFixes(); err != nil {
+		slog.Error("requeue running edition fixes", "error", err)
+	} else if n > 0 {
+		slog.Info("resuming edition fixes from before the restart", "count", n)
+	}
 	go s.runImportQueue(ctx)
 }
 
@@ -65,7 +70,8 @@ func (s *Server) wakeImportQueue() {
 
 func (s *Server) runImportQueue(ctx context.Context) {
 	for {
-		for ctx.Err() == nil && s.runNextImport(ctx) {
+		// Imports first; edition fixes run when no import is due.
+		for ctx.Err() == nil && (s.runNextImport(ctx) || s.runNextEditionFix(ctx)) {
 		}
 		// This is the only worker, and it is between imports: an item
 		// still marked running had its outcome lost (the database refused

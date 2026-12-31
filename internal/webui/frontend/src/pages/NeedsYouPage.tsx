@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Status } from '../types'
 import MatchesPage from './MatchesPage'
 import EditionsPage from './EditionsPage'
+import FixEditionsPage from './FixEditionsPage'
 import ImportQueuePanel from '../components/ImportQueuePanel'
 import AllCaughtUp from '../components/AllCaughtUp'
 import { ImportQueueContext, useImportQueue } from '../hooks/useImportQueue'
@@ -64,6 +65,7 @@ export default function NeedsYouPage({ status = null, onSyncStarted = () => {} }
         <div className="flex flex-col gap-12">
           <MatchesPage status={status} onSyncStarted={onSyncStarted} reloadKey={reloadKey} onLoaded={setUnmatched} />
           <EditionsPage reloadKey={reloadKey} onLoaded={setEditions} />
+          <FixEditionsPage />
         </div>
       </div>
     </ImportQueueContext.Provider>

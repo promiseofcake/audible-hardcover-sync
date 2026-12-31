@@ -177,7 +177,8 @@ export default function EditionsPage({ reloadKey = 0, onLoaded }: EditionsPagePr
           These books synced, but Hardcover has no audiobook edition linked to your Audible copy, so length and progress
           may come from another edition. Hardcover can add it from Audible, with the narrator, length and cover. That
           changes Hardcover's shared catalog, so it only happens when you press Add, and each book can be added once.
-          Your Hardcover entry keeps its current edition.
+          Your Hardcover entry keeps its current edition; once the audiobook is added, Fix editions below can move it
+          there.
         </p>
       </header>
 

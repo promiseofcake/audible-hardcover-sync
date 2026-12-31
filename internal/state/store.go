@@ -100,7 +100,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema + importQueueSchema); err != nil {
+	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema + importQueueSchema + editionFixSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
@@ -111,6 +111,10 @@ func Open(path string) (*Store, error) {
 		{"sync_actions", "set_edition_id", `INTEGER NOT NULL DEFAULT 0`},
 		{"book_editions", "imported", `INTEGER NOT NULL DEFAULT 0`},
 		{"import_queue", "failures", `INTEGER NOT NULL DEFAULT 0`},
+		{"sync_actions", "moved_read_ids", `TEXT NOT NULL DEFAULT 'null'`},
+		{"edition_fixes", "from_format", `TEXT NOT NULL DEFAULT ''`},
+		{"edition_fixes", "phase", `TEXT NOT NULL DEFAULT ''`},
+		{"edition_fixes", "plan_read_ids", `TEXT NOT NULL DEFAULT 'null'`},
 	} {
 		if err := addColumn(db, c.table, c.name, c.ddl); err != nil {
 			db.Close()
@@ -185,6 +189,9 @@ func (s *Store) Get(asin string) (*BookState, error) {
 // new. A missing row is not an error.
 func (s *Store) Forget(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM sync_state WHERE asin = ?`, asin); err != nil {
+		return fmt.Errorf("forget %q: %w", asin, err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM edition_fixes WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("forget %q: %w", asin, err)
 	}
 	return s.ForgetEdition(asin)

@@ -41,6 +41,8 @@ type Server struct {
 
 	// testImporter replaces the Hardcover client in tests.
 	testImporter AudibleImporter
+	// testFixer replaces the Hardcover client for Fix editions in tests.
+	testFixer EditionFixer
 	// queueWake tells the import queue's worker an import was queued.
 	queueWake chan struct{}
 	// bookOps marks a book busy with an import, a match, a Not wanted or a
@@ -73,6 +75,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/import-queue/clear", s.handleClearImports)
 	mux.HandleFunc("POST /api/import-queue/{asin}/cancel", s.handleCancelImport)
 	mux.HandleFunc("POST /api/import-queue/{asin}/remove", s.handleRemoveImport)
+	mux.HandleFunc("GET /api/edition-fixes", s.handleEditionFixes)
+	mux.HandleFunc("GET /api/edition-fixes/preview", s.handleEditionFixPreview)
+	mux.HandleFunc("POST /api/edition-fixes", s.handleQueueEditionFixes)
+	mux.HandleFunc("POST /api/edition-fixes/cancel", s.handleCancelEditionFixes)
+	mux.HandleFunc("POST /api/edition-fixes/clear", s.handleClearEditionFixes)
+	mux.HandleFunc("POST /api/edition-fixes/{asin}/put-back", s.handlePutBackEdition)
+	mux.HandleFunc("POST /api/edition-fixes/{asin}/retry", s.handleRetryEditionFix)
 	mux.HandleFunc("GET /api/editions/missing", s.handleMissingEditions)
 	mux.HandleFunc("POST /api/editions/{asin}/dismiss", s.handleDismissEdition)
 	if s.svc != nil {

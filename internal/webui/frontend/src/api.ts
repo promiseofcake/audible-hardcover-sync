@@ -1,4 +1,4 @@
-import type { AddMissingPreview, AddMissingResult, CancelImportsResult, ImportItem, ImportQueue, MissingEdition, UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
+import type { AddMissingPreview, EditionFix, EditionFixPreview, EditionFixResult, EditionFixes, AddMissingResult, CancelImportsResult, ImportItem, ImportQueue, MissingEdition, UnmatchedBook, SearchResultItem, Status, NotifyTarget, Preferences, ReviewFilter, ReviewDecision, ReviewItem, RemovePreview } from './types'
 
 async function fetchOK(input: RequestInfo, init?: RequestInit): Promise<Response> {
   const res = await fetch(input, init)
@@ -191,4 +191,53 @@ export function previewRemove(asin: string): Promise<RemovePreview> {
 
 export async function removeFromHardcover(asin: string, token: string): Promise<void> {
   await send('POST', `/api/review/${encodeURIComponent(asin)}/remove`, { token })
+}
+
+// previewEditionFixes lists the books on your Hardcover shelf that aren't
+// on the audiobook edition linked to your Audible copy. includeOwn adds
+// the books that were on the shelf before the app.
+export function previewEditionFixes(includeOwn: boolean): Promise<EditionFixPreview> {
+  return fetchJSON(`/api/edition-fixes/preview${includeOwn ? '?own=1' : ''}`)
+}
+
+// editionFixBody is the request that moves exactly these books.
+// includeOwn is the user's "include books that were on my shelf" choice:
+// without it the server moves none of their own entries.
+export function editionFixBody(books: EditionFix[], includeOwn: boolean): string {
+  return JSON.stringify({
+    includeOwn,
+    books: books.map((b) => ({ asin: b.asin, userBookId: b.userBookId, fromEditionId: b.fromEditionId, toEditionId: b.toEditionId })),
+  })
+}
+
+// queueEditionFixes moves exactly the books confirmed from the preview;
+// any that changed since are skipped.
+export function queueEditionFixes(books: EditionFix[], includeOwn: boolean): Promise<EditionFixResult> {
+  return fetchJSON('/api/edition-fixes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: editionFixBody(books, includeOwn),
+  })
+}
+
+// retryEditionFix moves the reads a part-done move left behind.
+export async function retryEditionFix(asin: string): Promise<void> {
+  await fetchOK(`/api/edition-fixes/${encodeURIComponent(asin)}/retry`, { method: 'POST' })
+}
+
+export function fetchEditionFixes(): Promise<EditionFixes> {
+  return fetchJSON('/api/edition-fixes')
+}
+
+export function cancelEditionFixes(): Promise<{ cancelled: number }> {
+  return fetchJSON('/api/edition-fixes/cancel', { method: 'POST' })
+}
+
+export async function clearEditionFixes(): Promise<void> {
+  await fetchOK('/api/edition-fixes/clear', { method: 'POST' })
+}
+
+// putBackEdition moves a fixed book back to the edition it had.
+export async function putBackEdition(asin: string): Promise<void> {
+  await fetchOK(`/api/edition-fixes/${encodeURIComponent(asin)}/put-back`, { method: 'POST' })
 }
