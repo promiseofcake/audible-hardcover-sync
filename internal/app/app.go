@@ -47,6 +47,10 @@ type App struct {
 	prefsChanged chan struct{}
 
 	removeHC hardcoverRemover // test seam for Remove; nil uses hc
+
+	// removePlans maps an ASIN to the fingerprint of the Remove plan last
+	// shown for it, so Remove deletes only what the user saw.
+	removePlans gosync.Map
 }
 
 // New loads the Hardcover token (from the environment, or the one saved

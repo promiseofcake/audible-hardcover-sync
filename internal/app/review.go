@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -171,7 +174,12 @@ func (a *App) actionsFor(asin string) ([]state.SyncAction, error) {
 	return acts, nil
 }
 
-// PreviewRemove describes what Remove(asin) would delete.
+// ErrPlanChanged means what Remove would delete is not what the user was
+// last shown, or nothing was shown: the plan must be previewed again.
+var ErrPlanChanged = errors.New("what Remove would delete has changed since it was shown: open Remove again to check it")
+
+// PreviewRemove describes what Remove(asin) would delete, and remembers
+// it: Remove refuses to delete anything else.
 func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, error) {
 	acts, err := a.actionsFor(asin)
 	if err != nil {
@@ -181,6 +189,28 @@ func (a *App) PreviewRemove(ctx context.Context, asin string) (RemovePreview, er
 	if err != nil {
 		return RemovePreview{}, err
 	}
+	p, err := previewRemove(ctx, hc, acts)
+	if err != nil {
+		return RemovePreview{}, err
+	}
+	a.removePlans.Store(asin, planFingerprint(acts, p))
+	return p, nil
+}
+
+// planFingerprint identifies a Remove plan: the logged writes it undoes
+// and what the user was told it deletes.
+func planFingerprint(acts []state.SyncAction, p RemovePreview) string {
+	b, _ := json.Marshal(struct {
+		Acts        []state.SyncAction
+		Deletes     []string
+		AlsoDeletes []string
+	}{acts, p.Deletes, p.AlsoDeletes})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// previewRemove builds the preview of undoing acts.
+func previewRemove(ctx context.Context, hc hardcoverRemover, acts []state.SyncAction) (RemovePreview, error) {
 	p := RemovePreview{Deletes: []string{}, AlsoDeletes: []string{}}
 	var insert *state.SyncAction
 	for i := len(acts) - 1; i >= 0; i-- {
@@ -249,9 +279,10 @@ func userData(acts []state.SyncAction, d *hardcover.UserBookDetails) []string {
 
 // Remove undoes the sync's logged Hardcover writes for asin, newest first,
 // then forgets them and the book's sync state and marks it Not wanted so
-// the next sync leaves it alone. Rows already gone on Hardcover count as removed. A Hardcover
-// error stops the walk and keeps the log and decision, so Remove can be
-// retried.
+// the next sync leaves it alone. It deletes nothing unless the plan is the
+// one PreviewRemove last showed (ErrPlanChanged otherwise). Rows already
+// gone on Hardcover count as removed. A Hardcover error stops the walk and
+// keeps the log and decision, so Remove can be retried.
 func (a *App) Remove(ctx context.Context, asin string) error {
 	if !a.running.TryLock() {
 		return ErrSyncRunning
@@ -266,6 +297,16 @@ func (a *App) Remove(ctx context.Context, asin string) error {
 	if err != nil {
 		return err
 	}
+	// The user may have added a review, or a sync logged another write,
+	// since the preview: check the plan again before deleting anything.
+	p, err := previewRemove(ctx, hc, acts)
+	if err != nil {
+		return err
+	}
+	shown, ok := a.removePlans.Load(asin)
+	if !ok || shown != planFingerprint(acts, p) {
+		return ErrPlanChanged
+	}
 	for i := len(acts) - 1; i >= 0; i-- {
 		if err := undo(ctx, hc, acts[i]); err != nil {
 			return fmt.Errorf("remove %q from Hardcover: %w", asin, err)
@@ -274,6 +315,7 @@ func (a *App) Remove(ctx context.Context, asin string) error {
 	if err := a.store.ClearActions(asin); err != nil {
 		return err
 	}
+	a.removePlans.Delete(asin)
 	// Without its sync state the book counts as new, so turning it back
 	// to Sync adds it again instead of looking unchanged.
 	if err := a.store.Forget(asin); err != nil {

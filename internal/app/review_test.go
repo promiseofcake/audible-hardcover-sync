@@ -322,7 +322,7 @@ func TestRemove(t *testing.T) {
 			f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: tt.details}, failOn: tt.failOn}
 			a.removeHC = f
 			seedActions(t, a, tt.acts...)
-			err := a.Remove(context.Background(), "B1")
+			err := previewAndRemove(a)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Remove() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -369,7 +369,7 @@ func TestRemoveForgetsSyncState(t *testing.T) {
 	if err := a.store.Upsert(state.BookState{ASIN: "B1", Status: state.StatusFinished, HardcoverBookID: &bookID}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Remove(context.Background(), "B1"); err != nil {
+	if err := previewAndRemove(a); err != nil {
 		t.Fatal(err)
 	}
 	if bs, _ := a.store.Get("B1"); bs != nil {
@@ -389,7 +389,7 @@ func TestRemove_PromotedPartialFailureRetries(t *testing.T) {
 	f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {}}, failOn: "delete read 12"}
 	a.removeHC = f
 	seedActions(t, a, state.SyncAction{Kind: state.ActionPromoted, UserBookID: 200, PrevStatusID: hardcover.StatusWantToRead, CreatedReadIDs: []int64{11, 12}})
-	if err := a.Remove(context.Background(), "B1"); err == nil {
+	if err := previewAndRemove(a); err == nil {
 		t.Fatal("Remove() error = nil, want the read delete failure")
 	}
 	if has, _ := a.store.HasActions("B1"); !has {
@@ -406,5 +406,60 @@ func TestRemove_PromotedPartialFailureRetries(t *testing.T) {
 	rb, _ := a.store.ReviewBook("B1")
 	if has || rb.Decision != state.DecisionNotWanted {
 		t.Errorf("actions kept=%v decision=%q, want cleared and not_wanted", has, rb.Decision)
+	}
+}
+
+// previewAndRemove shows the plan, as the Remove dialog does, then confirms.
+func previewAndRemove(a *App) error {
+	if _, err := a.PreviewRemove(context.Background(), "B1"); err != nil {
+		return err
+	}
+	return a.Remove(context.Background(), "B1")
+}
+
+// Remove deletes nothing it didn't show: without a preview, or when the
+// plan changed after it (the user added a review, a sync logged a write).
+func TestRemove_RefusesAPlanItDidNotShow(t *testing.T) {
+	inserted := state.SyncAction{Kind: state.ActionInserted, UserBookID: 200}
+	tests := []struct {
+		name   string
+		change func(a *App, f *fakeRemover)
+	}{
+		{"no preview", nil},
+		{"review added after the preview", func(_ *App, f *fakeRemover) {
+			f.details[200] = &hardcover.UserBookDetails{HasReview: true}
+		}},
+		{"a sync logged a write after the preview", func(a *App, _ *fakeRemover) {
+			if err := a.store.RecordAction(state.SyncAction{ASIN: "B1", Kind: state.ActionReadStarted, UserBookID: 200, ReadID: 12}); err != nil {
+				panic(err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newTestApp(t, nil)
+			f := &fakeRemover{details: map[int64]*hardcover.UserBookDetails{200: {}}}
+			a.removeHC = f
+			seedActions(t, a, inserted)
+			if tt.change != nil {
+				if _, err := a.PreviewRemove(context.Background(), "B1"); err != nil {
+					t.Fatal(err)
+				}
+				tt.change(a, f)
+			}
+			if err := a.Remove(context.Background(), "B1"); !errors.Is(err, ErrPlanChanged) {
+				t.Fatalf("Remove() error = %v, want ErrPlanChanged", err)
+			}
+			if len(f.calls) != 0 {
+				t.Errorf("Hardcover calls = %v, want none", f.calls)
+			}
+			if has, _ := a.store.HasActions("B1"); !has {
+				t.Error("actions cleared, want kept")
+			}
+			// Looking again shows the new plan, and Remove then goes ahead.
+			if err := previewAndRemove(a); err != nil {
+				t.Fatalf("Remove() after a fresh preview error = %v", err)
+			}
+		})
 	}
 }

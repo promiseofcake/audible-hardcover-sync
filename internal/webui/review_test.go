@@ -44,6 +44,7 @@ func TestReviewEndpoints(t *testing.T) {
 		{"remove", svc(), "POST", "/api/review/A1/remove", "", 204, ""},
 		{"remove nothing logged", &fakeService{removeErr: app.ErrNothingToRemove}, "POST", "/api/review/A1/remove", "", 404, `not added`},
 		{"remove during sync", &fakeService{removeErr: app.ErrSyncRunning}, "POST", "/api/review/A1/remove", "", 409, `already running`},
+		{"remove after the plan changed", &fakeService{removeErr: app.ErrPlanChanged}, "POST", "/api/review/A1/remove", "", 409, `open Remove again`},
 		{"remove hardcover error", &fakeService{removeErr: errors.New("hardcover down")}, "POST", "/api/review/A1/remove", "", 500, `hardcover down`},
 		{"status has waiting", svc(), "GET", "/api/status", "", 200, `"waiting":3`},
 		{"empty asin entry", svc(), "PUT", "/api/review/decision", `{"asins":[""],"decision":"sync"}`, 400, `invalid ASIN`},

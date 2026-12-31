@@ -118,7 +118,7 @@ func removeStatus(err error) int {
 	switch {
 	case errors.Is(err, app.ErrNothingToRemove):
 		return http.StatusNotFound
-	case errors.Is(err, app.ErrSyncRunning):
+	case errors.Is(err, app.ErrSyncRunning), errors.Is(err, app.ErrPlanChanged):
 		return http.StatusConflict
 	}
 	return http.StatusInternalServerError
