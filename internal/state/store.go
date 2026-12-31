@@ -31,6 +31,29 @@ type BookState struct {
 	// that hasn't finished yet. nil when no re-listen is in progress.
 	RelistenReadID *int64
 	UpdatedAt      time.Time
+	Evidence
+}
+
+// Evidence is what the sync has observed about a book's listening, kept
+// apart from the synced state so that no outcome (a skip, a review, a
+// failed write) and no restart loses it. Upsert never writes it; only
+// RecordEvidence does.
+type Evidence struct {
+	// CompletedAt is the book's last effective completion: when listening
+	// ended, which is the last listen for a book heard to the end and
+	// marked finished later. It is only ever moved later, never cleared.
+	CompletedAt *time.Time
+	// MarkedAt is Audible's finish time as last seen (when the book was
+	// marked or played to the end). Stored, never used for ordering.
+	MarkedAt *time.Time
+	// ResetSeenAt is when the book was first seen back near the beginning
+	// after CompletedAt. Cleared once a re-listen read is confirmed.
+	ResetSeenAt *time.Time
+	// LastListenedAt is the last-listened time last seen.
+	LastListenedAt *time.Time
+	// BaselineAt is when the book was recorded without a write because its
+	// activity predates the first-sync start date.
+	BaselineAt *time.Time
 }
 
 type Store struct {
@@ -52,7 +75,12 @@ CREATE TABLE IF NOT EXISTS sync_state (
     notified_unmatched INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     cover_url TEXT NOT NULL DEFAULT '',
-    relisten_read_id INTEGER
+    relisten_read_id INTEGER,
+    completed_at TEXT,
+    marked_at TEXT,
+    reset_seen_at TEXT,
+    last_listened_at TEXT,
+    baseline_at TEXT
 );`
 
 // addColumn upgrades databases created before a column existed. CREATE
@@ -74,23 +102,21 @@ func addColumn(db *sql.DB, table, name, ddl string) error {
 
 // busyTimeout is how long a write waits for another connection's write,
 // such as a sync saving a book while the user marks one Not wanted,
-// instead of failing at once with "database is locked".
+// instead of failing at once with "database is locked" (SQLITE_BUSY).
 const busyTimeout = "_pragma=busy_timeout(10000)"
 
 func Open(path string) (*Store, error) {
-	dsn := path
-	if strings.Contains(dsn, "?") {
-		dsn += "&" + busyTimeout
-	} else {
-		dsn += "?" + busyTimeout
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", path+sep+busyTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
 	if strings.HasPrefix(path, ":memory:") {
-		// Each connection to :memory: is a separate, empty database, so an
-		// in-memory store (tests) keeps to one connection.
+		// Each connection to :memory: is its own empty database, so an
+		// in-memory store (tests) must keep to one connection.
 		db.SetMaxOpenConns(1)
 	}
 	// The backfill must only run on the Open that creates review_books, so
@@ -100,21 +126,20 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(schema + settingsSchema + actionsSchema + editionsSchema + importQueueSchema + editionFixSchema); err != nil {
+	if _, err := db.Exec(schema + settingsSchema + actionsSchema + heldSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 	for _, c := range []struct{ table, name, ddl string }{
 		{"sync_state", "cover_url", `TEXT NOT NULL DEFAULT ''`},
 		{"sync_state", "relisten_read_id", `INTEGER`},
+		{"sync_state", "completed_at", `TEXT`},
+		{"sync_state", "marked_at", `TEXT`},
+		{"sync_state", "reset_seen_at", `TEXT`},
+		{"sync_state", "last_listened_at", `TEXT`},
+		{"sync_state", "baseline_at", `TEXT`},
 		{"sync_actions", "prev_edition_id", `INTEGER NOT NULL DEFAULT 0`},
 		{"sync_actions", "set_edition_id", `INTEGER NOT NULL DEFAULT 0`},
-		{"book_editions", "imported", `INTEGER NOT NULL DEFAULT 0`},
-		{"import_queue", "failures", `INTEGER NOT NULL DEFAULT 0`},
-		{"sync_actions", "moved_read_ids", `TEXT NOT NULL DEFAULT 'null'`},
-		{"edition_fixes", "from_format", `TEXT NOT NULL DEFAULT ''`},
-		{"edition_fixes", "phase", `TEXT NOT NULL DEFAULT ''`},
-		{"edition_fixes", "plan_read_ids", `TEXT NOT NULL DEFAULT 'null'`},
 	} {
 		if err := addColumn(db, c.table, c.name, c.ddl); err != nil {
 			db.Close()
@@ -126,10 +151,6 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, err
 		}
-	}
-	if err := addColumn(db, "review_books", "clean_checked_at", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		db.Close()
-		return nil, err
 	}
 	return &Store{db: db}, nil
 }
@@ -148,11 +169,15 @@ func scanBookState(scanner func(dest ...any) error) (BookState, error) {
 	var updatedAt string
 	var hardcoverBookID, relistenReadID sql.NullInt64
 	var unmatched, notified int
+	var completed, marked, reset, listened, baseline sql.NullString
 
 	if err := scanner(&bs.ASIN, &bs.Title, &bs.Author, &bs.Status, &bs.PercentComplete, &hardcoverBookID,
-		&unmatched, &notified, &updatedAt, &bs.CoverURL, &relistenReadID); err != nil {
+		&unmatched, &notified, &updatedAt, &bs.CoverURL, &relistenReadID,
+		&completed, &marked, &reset, &listened, &baseline); err != nil {
 		return bs, err
 	}
+	bs.CompletedAt, bs.MarkedAt, bs.ResetSeenAt = parseOptTime(completed), parseOptTime(marked), parseOptTime(reset)
+	bs.LastListenedAt, bs.BaselineAt = parseOptTime(listened), parseOptTime(baseline)
 	if hardcoverBookID.Valid {
 		bs.HardcoverBookID = &hardcoverBookID.Int64
 	}
@@ -172,7 +197,8 @@ func scanBookState(scanner func(dest ...any) error) (BookState, error) {
 func (s *Store) Get(asin string) (*BookState, error) {
 	row := s.db.QueryRow(`
 		SELECT asin, title, author, status, percent_complete, hardcover_book_id,
-		       unmatched, notified_unmatched, updated_at, cover_url, relisten_read_id
+		       unmatched, notified_unmatched, updated_at, cover_url, relisten_read_id,
+		       completed_at, marked_at, reset_seen_at, last_listened_at, baseline_at
 		FROM sync_state WHERE asin = ?`, asin)
 
 	bs, err := scanBookState(row.Scan)
@@ -191,10 +217,7 @@ func (s *Store) Forget(asin string) error {
 	if _, err := s.db.Exec(`DELETE FROM sync_state WHERE asin = ?`, asin); err != nil {
 		return fmt.Errorf("forget %q: %w", asin, err)
 	}
-	if _, err := s.db.Exec(`DELETE FROM edition_fixes WHERE asin = ?`, asin); err != nil {
-		return fmt.Errorf("forget %q: %w", asin, err)
-	}
-	return s.ForgetEdition(asin)
+	return nil
 }
 
 func (s *Store) Upsert(bs BookState) error {
@@ -224,7 +247,8 @@ func (s *Store) Upsert(bs BookState) error {
 func (s *Store) ListUnmatched() ([]BookState, error) {
 	rows, err := s.db.Query(`
 		SELECT asin, title, author, status, percent_complete, hardcover_book_id,
-		       unmatched, notified_unmatched, updated_at, cover_url, relisten_read_id
+		       unmatched, notified_unmatched, updated_at, cover_url, relisten_read_id,
+		       completed_at, marked_at, reset_seen_at, last_listened_at, baseline_at
 		FROM sync_state WHERE unmatched = 1`)
 	if err != nil {
 		return nil, fmt.Errorf("list unmatched: %w", err)
@@ -255,4 +279,43 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func parseOptTime(s sql.NullString) *time.Time {
+	if !s.Valid || s.String == "" {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, s.String)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+func optTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// RecordEvidence writes e for asin's existing sync state row, leaving the
+// synced status and percent alone. A nil field keeps the stored value,
+// except ResetSeenAt when clearReset is set. It is a no-op when asin has
+// no row yet.
+func (s *Store) RecordEvidence(asin string, e Evidence, clearReset bool) error {
+	_, err := s.db.Exec(`
+		UPDATE sync_state SET
+			completed_at = COALESCE(?, completed_at),
+			marked_at = COALESCE(?, marked_at),
+			reset_seen_at = CASE WHEN ? THEN NULL ELSE COALESCE(?, reset_seen_at) END,
+			last_listened_at = COALESCE(?, last_listened_at),
+			baseline_at = COALESCE(?, baseline_at)
+		WHERE asin = ?`,
+		optTime(e.CompletedAt), optTime(e.MarkedAt), clearReset, optTime(e.ResetSeenAt),
+		optTime(e.LastListenedAt), optTime(e.BaselineAt), asin)
+	if err != nil {
+		return fmt.Errorf("record evidence %q: %w", asin, err)
+	}
+	return nil
 }

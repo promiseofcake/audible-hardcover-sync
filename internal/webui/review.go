@@ -1,9 +1,10 @@
 package webui
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
+	"io"
 	"net/http"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/app"
@@ -97,14 +98,6 @@ func (s *Server) handleReviewDecision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	for _, asin := range req.ASINs {
-		release, busy := s.claimBook(asin, "decision")
-		if busy != "" {
-			writeError(w, http.StatusConflict, busyError(busy))
-			return
-		}
-		defer release()
-	}
 	err := s.svc.SetReviewDecision(req.ASINs, d)
 	if errors.Is(err, state.ErrUnknownASIN) {
 		writeError(w, http.StatusBadRequest, err)
@@ -114,32 +107,22 @@ func (s *Server) handleReviewDecision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if d == state.DecisionNotWanted {
-		// A Not wanted book's waiting import is dropped.
-		for _, asin := range req.ASINs {
-			if _, err := s.store.CancelQueuedImport(asin); err != nil {
-				slog.Error("cancel queued import", "asin", asin, "error", err)
-			}
-		}
-	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 type removePreviewDTO struct {
 	Deletes     []string `json:"deletes"`
 	AlsoDeletes []string `json:"alsoDeletes"`
-	// Token names this plan; Remove needs it back to act.
-	Token string `json:"token"`
+	// Plan goes back in the Remove request, so only this plan is deleted.
+	Plan string `json:"plan"`
 }
 
 // removeStatus maps a Remove error to an HTTP status.
 func removeStatus(err error) int {
 	switch {
-	case errors.Is(err, app.ErrNothingToRemove), errors.Is(err, state.ErrUnknownASIN):
+	case errors.Is(err, app.ErrNothingToRemove):
 		return http.StatusNotFound
-	case errors.Is(err, app.ErrRemovePlanChanged), errors.Is(err, app.ErrNotSyncing):
-		return http.StatusConflict
-	case errors.Is(err, app.ErrSyncRunning):
+	case errors.Is(err, app.ErrSyncRunning), errors.Is(err, app.ErrPlanChanged):
 		return http.StatusConflict
 	}
 	return http.StatusInternalServerError
@@ -156,7 +139,7 @@ func (s *Server) handleRemovePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, removeStatus(err), err)
 		return
 	}
-	dto := removePreviewDTO{Deletes: p.Deletes, AlsoDeletes: p.AlsoDeletes, Token: p.Token}
+	dto := removePreviewDTO{Deletes: p.Deletes, AlsoDeletes: p.AlsoDeletes, Plan: p.Plan}
 	if dto.Deletes == nil {
 		dto.Deletes = []string{}
 	}
@@ -172,17 +155,13 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errInvalidASIN)
 		return
 	}
-	// The confirm carries the token of the plan the dialog showed.
 	var req struct {
-		Token string `json:"token"`
+		Plan string `json:"plan"`
 	}
-	if r.ContentLength != 0 {
-		if !decode(w, r, &req) {
-			return
-		}
-	}
-	if err := s.svc.Remove(r.Context(), asin, req.Token); err != nil {
-		slog.Warn("remove from hardcover failed", "asin", asin, "reason", err.Error())
+	// A missing or unreadable body leaves the plan empty, which Remove
+	// refuses with 409.
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	if err := s.svc.Remove(r.Context(), asin, req.Plan); err != nil {
 		writeError(w, removeStatus(err), err)
 		return
 	}

@@ -24,7 +24,7 @@ const (
 )
 
 // SyncModes are the choices for which Audible books sync to Hardcover.
-var SyncModes = []string{"all", "skip_shared", "confirm_shared", "confirm_unsure", "confirm_all"}
+var SyncModes = []string{"all", "skip_shared", "confirm_shared", "confirm_all"}
 
 // ReviewNotifyOptions are the choices for how often the "books waiting for
 // review" message is sent.

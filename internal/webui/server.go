@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	gosync "sync"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
 	"github.com/kbuechl/audible-hardcover-sync/internal/state"
@@ -38,16 +37,6 @@ type Server struct {
 	testURL func(string) error
 
 	version string
-
-	// testImporter replaces the Hardcover client in tests.
-	testImporter AudibleImporter
-	// testFixer replaces the Hardcover client for Fix editions in tests.
-	testFixer EditionFixer
-	// queueWake tells the import queue's worker an import was queued.
-	queueWake chan struct{}
-	// bookOps marks a book busy with an import, a match, a Not wanted or a
-	// dismiss, so conflicting changes to one book don't run at once.
-	bookOps gosync.Map
 }
 
 // WithVersion sets the build version reported by /api/status.
@@ -57,7 +46,7 @@ func (s *Server) WithVersion(v string) *Server {
 }
 
 func New(store *state.Store, hc HardcoverSearcher) *Server {
-	return &Server{store: store, hc: hc, queueWake: make(chan struct{}, 1)}
+	return &Server{store: store, hc: hc}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -66,29 +55,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/unmatched/{asin}", s.handleAPIUnmatchedDetail)
 	mux.HandleFunc("GET /api/search", s.handleAPISearch)
 	mux.HandleFunc("POST /api/resolve", s.handleAPIResolve)
-	mux.HandleFunc("POST /api/audible-import", s.handleAudibleImport)
-	mux.HandleFunc("GET /api/import-queue", s.handleImportQueue)
-	mux.HandleFunc("GET /api/import-queue/{asin}", s.handleQueuedImport)
-	mux.HandleFunc("GET /api/import-queue/add-missing", s.handleAddMissingPreview)
-	mux.HandleFunc("POST /api/import-queue/add-missing", s.handleAddAllMissing)
-	mux.HandleFunc("POST /api/import-queue/cancel", s.handleCancelImports)
-	mux.HandleFunc("POST /api/import-queue/clear", s.handleClearImports)
-	mux.HandleFunc("POST /api/import-queue/{asin}/cancel", s.handleCancelImport)
-	mux.HandleFunc("POST /api/import-queue/{asin}/remove", s.handleRemoveImport)
-	mux.HandleFunc("GET /api/edition-fixes", s.handleEditionFixes)
-	mux.HandleFunc("GET /api/edition-fixes/preview", s.handleEditionFixPreview)
-	mux.HandleFunc("POST /api/edition-fixes", s.handleQueueEditionFixes)
-	mux.HandleFunc("POST /api/edition-fixes/cancel", s.handleCancelEditionFixes)
-	mux.HandleFunc("POST /api/edition-fixes/clear", s.handleClearEditionFixes)
-	mux.HandleFunc("POST /api/edition-fixes/{asin}/put-back", s.handlePutBackEdition)
-	mux.HandleFunc("POST /api/edition-fixes/{asin}/retry", s.handleRetryEditionFix)
-	mux.HandleFunc("GET /api/editions/missing", s.handleMissingEditions)
-	mux.HandleFunc("POST /api/editions/{asin}/dismiss", s.handleDismissEdition)
 	if s.svc != nil {
 		s.registerServiceRoutes(mux)
 	}
 	mux.Handle("/", spaHandler())
-	return mux
+	// The UI has no login, so refuse writes that another site's page sends
+	// from the user's browser: otherwise any page they open could match,
+	// remove or sync books on their Hardcover account. Reads (GET, HEAD)
+	// and non-browser clients without Origin or Sec-Fetch-Site pass.
+	return http.NewCrossOriginProtection().Handler(mux)
 }
 
 type unmatchedBookDTO struct {
@@ -98,9 +73,6 @@ type unmatchedBookDTO struct {
 	Status          string  `json:"status"`
 	PercentComplete float64 `json:"percentComplete"`
 	CoverURL        string  `json:"coverUrl,omitempty"`
-	// ImportPending means an Audible import started and Hardcover was
-	// still fetching it. Only the detail endpoint sets it.
-	ImportPending bool `json:"importPending,omitempty"`
 }
 
 func toUnmatchedBookDTO(bs state.BookState) unmatchedBookDTO {
@@ -153,14 +125,7 @@ func (s *Server) handleAPIUnmatchedDetail(w http.ResponseWriter, r *http.Request
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	dto := toUnmatchedBookDTO(*bs)
-	pending, err := s.store.PendingImport(asin)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	dto.ImportPending = pending != nil
-	writeJSON(w, http.StatusOK, dto)
+	writeJSON(w, http.StatusOK, toUnmatchedBookDTO(*bs))
 }
 
 type searchResultDTO struct {
@@ -237,12 +202,6 @@ func (s *Server) handleAPIResolve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "asin and hardcoverBookId are required", http.StatusBadRequest)
 		return
 	}
-	release, busy := s.claimBook(req.ASIN, "match")
-	if busy != "" {
-		http.Error(w, busyError(busy).Error(), http.StatusConflict)
-		return
-	}
-	defer release()
 
 	// Deliberately do NOT carry forward existing Status/PercentComplete
 	// here. Status is left at its zero value ("") so that sync.Run's

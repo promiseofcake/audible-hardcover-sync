@@ -87,34 +87,3 @@ describe('useDebouncedSearch', () => {
     }
   })
 })
-
-describe('useDebouncedSearch errors', () => {
-  it('reports a failed search and clears earlier results', async () => {
-    vi.restoreAllMocks()
-    const spy = vi.spyOn(api, 'searchHardcover')
-      .mockResolvedValueOnce([{ id: 1, title: 'Dune', authorNames: [], slug: 'dune' }])
-      .mockRejectedValueOnce(new Error('search down'))
-    const { result } = renderHook(() => useDebouncedSearch('A1', 'Dune'))
-    await waitFor(() => expect(result.current.results).toHaveLength(1))
-    act(() => result.current.setQuery('Dune Frank'))
-    await waitFor(() => expect(result.current.error).toBe('search down'))
-    expect(result.current.results).toHaveLength(0)
-    expect(spy).toHaveBeenCalledTimes(2)
-  })
-})
-
-describe('useDebouncedSearch outdated failures', () => {
-  it('ignores a failure from a search a newer one replaced', async () => {
-    vi.restoreAllMocks()
-    let rejectFirst: (e: Error) => void = () => {}
-    vi.spyOn(api, 'searchHardcover')
-      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject }))
-      .mockResolvedValueOnce([{ id: 2, title: 'Dune', authorNames: [], slug: 'dune' }])
-    const { result } = renderHook(() => useDebouncedSearch('A1', 'Dune'))
-    act(() => result.current.setQuery('Dune Frank'))
-    await waitFor(() => expect(result.current.results).toHaveLength(1))
-    await act(async () => rejectFirst(new Error('stale failure')))
-    expect(result.current.error).toBeNull()
-    expect(result.current.results).toHaveLength(1)
-  })
-})

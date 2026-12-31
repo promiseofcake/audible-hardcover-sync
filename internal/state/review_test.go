@@ -254,24 +254,3 @@ func TestInitReviewBooks_FailedBackfillRetries(t *testing.T) {
 		t.Errorf("Decision = %q, want backfilled sync on retry", got.Decision)
 	}
 }
-
-func TestClaimSyncDecision(t *testing.T) {
-	s := openTestStore(t)
-	for _, asin := range []string{"A1", "A2"} {
-		if err := s.SeeReviewBook(ReviewBook{ASIN: asin}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := s.SetDecision([]string{"A2"}, DecisionNotWanted); err != nil {
-		t.Fatal(err)
-	}
-	if d, err := s.ClaimSyncDecision("A1"); err != nil || d != DecisionSync {
-		t.Errorf("ClaimSyncDecision(undecided) = %q, %v; want sync", d, err)
-	}
-	if d, err := s.ClaimSyncDecision("A2"); err != nil || d != DecisionNotWanted {
-		t.Errorf("ClaimSyncDecision(not wanted) = %q, %v; want not_wanted kept", d, err)
-	}
-	if _, err := s.ClaimSyncDecision("A3"); !errors.Is(err, ErrUnknownASIN) {
-		t.Errorf("ClaimSyncDecision(unknown) error = %v, want ErrUnknownASIN", err)
-	}
-}

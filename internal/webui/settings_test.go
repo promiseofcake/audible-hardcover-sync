@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/app"
@@ -16,12 +15,7 @@ import (
 )
 
 type fakeService struct {
-	syncing bool
-	// exclusiveGate, when set, holds Exclusive until it is closed, like a
-	// running sync.
-	exclusiveGate chan struct{}
-	// syncRuns is how many Exclusive calls answer ErrSyncRunning first.
-	syncRuns   atomic.Int32
+	syncing    bool
 	tokenErr   error
 	finishErr  error
 	resetErr   error
@@ -40,16 +34,18 @@ type fakeService struct {
 	gotASINs    []string
 	gotDecision state.Decision
 
-	preview   app.RemovePreview
-	removeErr error
-	removed   string
+	preview     app.RemovePreview
+	removeErr   error
+	removed     string
+	removedPlan string
 }
 
 func (f *fakeService) PreviewRemove(_ context.Context, asin string) (app.RemovePreview, error) {
 	return f.preview, f.removeErr
 }
-func (f *fakeService) Remove(_ context.Context, asin, _ string) error {
+func (f *fakeService) Remove(_ context.Context, asin, plan string) error {
 	f.removed = asin
+	f.removedPlan = plan
 	return f.removeErr
 }
 
@@ -94,17 +90,7 @@ func (f *fakeService) Sync(context.Context) (state.SyncReport, error) {
 	}
 	return state.SyncReport{}, nil
 }
-func (f *fakeService) Syncing() bool { return f.syncing }
-
-func (f *fakeService) Exclusive(_ context.Context, fn func() error) error {
-	if f.syncing || f.syncRuns.Add(-1) >= 0 {
-		return app.ErrSyncRunning
-	}
-	if f.exclusiveGate != nil {
-		<-f.exclusiveGate
-	}
-	return fn()
-}
+func (f *fakeService) Syncing() bool                              { return f.syncing }
 func (f *fakeService) LastSync() (*state.SyncReport, error)       { return &state.SyncReport{Synced: 2}, nil }
 func (f *fakeService) ResetSync() error                           { return f.resetErr }
 func (f *fakeService) NotifyTargets() ([]app.NotifyTarget, error) { return f.targets, nil }

@@ -131,7 +131,7 @@ func TestClient_UpdateUserBookStatus_StatusOnly(t *testing.T) {
 		if obj["status_id"] != float64(StatusCurrentlyReading) || len(obj) != 1 {
 			t.Errorf("update object = %v, want only status_id", obj)
 		}
-		if !strings.Contains(query, "user_book_reads { id finished_at ") {
+		if !strings.Contains(query, "user_book_reads { id started_at finished_at ") {
 			t.Errorf("update query = %q, want the entry's reads selected", query)
 		}
 		return map[string]any{"update_user_book": map[string]any{"id": 200, "error": nil, "user_book": map[string]any{
@@ -294,44 +294,5 @@ func TestClient_NullUserBookReads(t *testing.T) {
 	e, err = c.UpdateUserBookStatus(context.Background(), 9, StatusRead, nil, nil, nil)
 	if err != nil || !reflect.DeepEqual(e, want) {
 		t.Errorf("UpdateUserBookStatus() = %+v, %v; want %+v", e, err, want)
-	}
-}
-
-func TestClient_EntryEditionsAndMoves(t *testing.T) {
-	var sent []map[string]any
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		switch {
-		case strings.Contains(query, "EntryEditions"):
-			return map[string]any{"user_books": []map[string]any{{
-				"edition_id":      11,
-				"user_book_reads": []map[string]any{{"id": 1, "edition_id": 11}, {"id": 2, "edition_id": nil}},
-			}}}, nil
-		case strings.Contains(query, "update_user_book_read"):
-			sent = append(sent, vars)
-			return map[string]any{"update_user_book_read": map[string]any{"id": vars["id"], "error": nil}}, nil
-		case strings.Contains(query, "update_user_book"):
-			sent = append(sent, vars)
-			return map[string]any{"update_user_book": map[string]any{"id": vars["id"], "error": nil}}, nil
-		}
-		return nil, errors.New("unexpected query")
-	})
-	ed, reads, found, err := c.EntryEditions(context.Background(), 50)
-	if err != nil || !found || ed == nil || *ed != 11 || len(reads) != 2 || *reads[0].EditionID != 11 || reads[1].EditionID != nil {
-		t.Fatalf("EntryEditions = %v %+v %v %v", ed, reads, found, err)
-	}
-	if err := c.SetEntryEdition(context.Background(), 50, 99); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.SetReadEdition(context.Background(), 1, 99); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range sent {
-		obj := v["object"].(map[string]any)
-		if len(obj) != 1 || obj["edition_id"] != float64(99) {
-			t.Errorf("update object = %v, want only edition_id 99", obj)
-		}
-	}
-	if len(sent) != 2 {
-		t.Errorf("updates = %d, want 2", len(sent))
 	}
 }

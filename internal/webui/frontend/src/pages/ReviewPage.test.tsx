@@ -80,7 +80,7 @@ describe('ReviewPage', () => {
     vi.spyOn(api, 'previewRemove').mockResolvedValue({
       deletes: ['Your library entry'],
       alsoDeletes: ['Your 4-star rating'],
-      token: 'plan-1',
+      plan: 'plan-1',
     })
     const remove = vi.spyOn(api, 'removeFromHardcover').mockResolvedValue(undefined)
     const user = userEvent.setup()
@@ -99,7 +99,7 @@ describe('ReviewPage', () => {
 
   it('keeps the book when the dialog is cancelled', async () => {
     mockList()
-    vi.spyOn(api, 'previewRemove').mockResolvedValue({ deletes: ['Your library entry'], alsoDeletes: [], token: 'plan-1' })
+    vi.spyOn(api, 'previewRemove').mockResolvedValue({ deletes: ['Your library entry'], alsoDeletes: [], plan: 'plan-1' })
     const remove = vi.spyOn(api, 'removeFromHardcover').mockResolvedValue(undefined)
     const user = userEvent.setup()
     render(<ReviewPage />)
@@ -162,7 +162,7 @@ describe('ReviewPage', () => {
 
   it('toasts and refreshes after a confirmed remove; Escape cancels the dialog', async () => {
     mockList()
-    vi.spyOn(api, 'previewRemove').mockResolvedValue({ deletes: ['Your library entry'], alsoDeletes: [], token: 'plan-1' })
+    vi.spyOn(api, 'previewRemove').mockResolvedValue({ deletes: ['Your library entry'], alsoDeletes: [], plan: 'plan-1' })
     vi.spyOn(api, 'removeFromHardcover').mockResolvedValue(undefined)
     const changed = vi.fn()
     const user = userEvent.setup()
