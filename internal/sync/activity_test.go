@@ -22,6 +22,7 @@ func TestCompletionDate(t *testing.T) {
 	}{
 		{"heard to 99% in May, marked in December", audible.LibraryItem{PercentComplete: 99, FinishedAt: dec, LastListened: may}, may},
 		{"marked finished at 40%", audible.LibraryItem{PercentComplete: 40, FinishedAt: dec, LastListened: may}, dec},
+		{"flagged finished at 40%", audible.LibraryItem{IsFinished: true, PercentComplete: 40, FinishedAt: dec, LastListened: may}, dec},
 		{"played to the end: last listen just after the finish", audible.LibraryItem{IsFinished: true, PercentComplete: 100, FinishedAt: may, LastListened: ptrTime("2026-05-20T21:00:09Z")}, may},
 		{"finished, marked later", audible.LibraryItem{IsFinished: true, PercentComplete: 100, FinishedAt: dec, LastListened: may}, may},
 		{"no last listen", audible.LibraryItem{PercentComplete: 99, FinishedAt: dec}, dec},
@@ -133,7 +134,7 @@ func TestRun_DropsAreNotRereads(t *testing.T) {
 			t.Errorf("reads %d, result %+v; want none and held", len(fh.reads), res)
 		}
 		held, _ := store.Held()
-		if len(held) != 1 || !strings.Contains(held[0].Reason, "no restart") {
+		if len(held) != 1 || !strings.Contains(held[0].Reason, "no start from the beginning") {
 			t.Errorf("held = %+v, want the missing restart named", held)
 		}
 	})
@@ -253,5 +254,126 @@ func TestRun_DatesOnlyChangedBooks(t *testing.T) {
 	}
 	if res.Errored != 0 {
 		t.Errorf("result = %+v, want no errors from a dating failure", res)
+	}
+}
+
+// A failed date lookup defers the book instead of treating it as undated:
+// a book heard to 99% in May and marked in December would otherwise be
+// dated December and close a read opened in October. On recovery the May
+// date holds the book (the October read is a later reading).
+func TestRun_FailedLookupDefers(t *testing.T) {
+	fh, store := newRelistenFixture(t, hardcover.UserBook{ID: 200, BookID: 777, StatusID: hardcover.StatusCurrentlyReading,
+		OpenReads: []hardcover.Read{{ID: 450, StartedAt: ptrTime("2026-10-05T00:00:00Z")}}}, &state.BookState{
+		ASIN: "A1", Status: state.StatusInProgress, PercentComplete: 90, HardcoverBookID: int64Ptr(777)})
+	fh.reads[450] = &fakeRead{userBookID: 200}
+	fa := &fakeAudible{items: []audible.LibraryItem{relistenItem(99, false, ptrTime("2026-12-01T05:37:44Z"))},
+		lastListened: map[string]time.Time{"A1": *ptrTime("2026-05-20T21:00:00Z")},
+		unanswered:   map[string]bool{"A1": true}, listenErr: errors.New("second batch failed")}
+	res := runDated(t, fa, fh, store)
+	if res.Deferred != 1 || len(fh.statusUpdates) != 0 {
+		t.Fatalf("failed lookup: result %+v, updates %v; want deferred and nothing written", res, fh.statusUpdates)
+	}
+	if bs, _ := store.Get("A1"); bs.Status != state.StatusInProgress || bs.MarkedAt != nil {
+		t.Errorf("state after a deferral = %+v, want it untouched", bs)
+	}
+	fa.unanswered, fa.listenErr = nil, nil
+	res = runDated(t, fa, fh, store)
+	if len(fh.statusUpdates) != 0 || res.Held != 1 {
+		t.Errorf("after recovery: result %+v, updates %v; want the October read left open and the book held", res, fh.statusUpdates)
+	}
+}
+
+// Books answered in a partly failed lookup sync; only the unanswered wait.
+func TestRun_PartlyFailedLookup(t *testing.T) {
+	fh := newFakeHardcover()
+	fh.byASIN = map[string]int64{"A": 1, "B": 2}
+	fa := &fakeAudible{items: []audible.LibraryItem{
+		{ASIN: "A", PercentComplete: 10, RuntimeSeconds: 3600},
+		{ASIN: "B", PercentComplete: 10, RuntimeSeconds: 3600},
+	}, unanswered: map[string]bool{"B": true}, listenErr: errors.New("down")}
+	res := runDated(t, fa, fh, newTestStore(t))
+	if _, ok := fh.inserted[1]; !ok || len(fh.inserted) != 1 || res.Deferred != 1 {
+		t.Errorf("inserted %v, result %+v; want A synced and B deferred", fh.inserted, res)
+	}
+}
+
+// A tracked re-listen read gets the same order check as any open read.
+func TestRun_RelistenFinishOrder(t *testing.T) {
+	restart := ptrTime("2026-10-18T05:29:00Z")
+	tests := []struct {
+		name     string
+		item     audible.LibraryItem
+		listened *time.Time
+		wantDone bool
+	}{
+		{"finished after the read started", relistenItem(100, true, ptrTime("2026-11-02T20:00:00Z")), ptrTime("2026-11-02T20:00:03Z"), true},
+		{"no finish time", relistenItem(100, true, nil), nil, false},
+		{"finished before the read started (late mark of an older listen)", relistenItem(99, false, ptrTime("2026-12-01T00:00:00Z")), ptrTime("2026-09-01T00:00:00Z"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fh, store := newRelistenFixture(t, readBook("2026-06-27"), nil)
+			readID := restarted(t, fh, store, restart)
+			fa := &fakeAudible{items: []audible.LibraryItem{tt.item}, lastListened: map[string]time.Time{}}
+			if tt.listened != nil {
+				fa.lastListened["A1"] = *tt.listened
+			}
+			res := runDated(t, fa, fh, store)
+			done := fh.reads[readID].finishedAt != nil
+			if done != tt.wantDone {
+				t.Errorf("read finished = %v, want %v (result %+v)", done, tt.wantDone, res)
+			}
+			bs, _ := store.Get("A1")
+			if !tt.wantDone && (res.Held != 1 || bs.RelistenReadID == nil) {
+				t.Errorf("held %d, tracked read %v; want held and still tracked", res.Held, bs.RelistenReadID)
+			}
+		})
+	}
+}
+
+// Progress on a book that is Read on Hardcover never opens a read without
+// a recorded start from the beginning, whether or not Audible finished it.
+func TestRun_ProgressWithoutResetIsHeld(t *testing.T) {
+	fh, store := newRelistenFixture(t, readBook("2026-06-27"), &state.BookState{
+		ASIN: "A1", Status: state.StatusInProgress, PercentComplete: 65, HardcoverBookID: int64Ptr(777)})
+	res := runDated(t, &fakeAudible{items: []audible.LibraryItem{relistenItem(66, false, nil)},
+		lastListened: map[string]time.Time{"A1": *ptrTime("2026-12-20T00:00:00Z")}}, fh, store)
+	if len(fh.reads) != 0 || res.Held != 1 {
+		t.Errorf("reads %d, result %+v; want none and held", len(fh.reads), res)
+	}
+}
+
+// Moving the start date earlier imports a baselined book once, from the
+// activity recorded when it was baselined, and leaves synced books alone.
+func TestRun_EarlierStartDateImportsBaselineOnce(t *testing.T) {
+	fh := newFakeHardcover()
+	fh.byASIN = map[string]int64{"JUL": 1, "SYNCED": 2}
+	store := newTestStore(t)
+	fa := &fakeAudible{items: []audible.LibraryItem{
+		{ASIN: "JUL", PercentComplete: 40, RuntimeSeconds: 3600},
+		{ASIN: "SYNCED", PercentComplete: 50, RuntimeSeconds: 3600},
+	}, lastListened: map[string]time.Time{"JUL": *ptrTime("2026-07-15T00:00:00Z"), "SYNCED": *ptrTime("2026-11-01T00:00:00Z")}}
+	run := func(start string) Result {
+		res, err := Run(context.Background(), Deps{Audible: datedAudible{fa}, Hardcover: fh, Store: store, Notifier: &fakeNotifier{}, StartDate: ptrTime(start)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := run("2026-10-01T00:00:00Z"); res.Baseline != 1 || len(fh.inserted) != 1 {
+		t.Fatalf("October cutoff: result %+v, inserted %v; want July baselined and November synced", res, fh.inserted)
+	}
+	fa.asked = nil
+	run("2026-06-01T00:00:00Z")
+	if _, ok := fh.inserted[1]; !ok || len(fh.inserted) != 2 {
+		t.Fatalf("June cutoff: inserted %v, want the July book imported", fh.inserted)
+	}
+	if len(fa.asked) != 0 {
+		t.Errorf("asked %v: the July book is unchanged, so its recorded date is used", fa.asked)
+	}
+	delete(fh.inserted, 1)
+	run("2026-06-01T00:00:00Z")
+	if len(fh.inserted) != 1 {
+		t.Errorf("third run inserted %v, want nothing new", fh.inserted)
 	}
 }

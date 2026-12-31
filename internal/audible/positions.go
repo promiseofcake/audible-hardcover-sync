@@ -13,31 +13,56 @@ import (
 // keep the URL short.
 const lastPositionsBatch = 25
 
-// LastListened returns when each book was last listened to, from Audible's
-// batch last-positions endpoint, for the asins that have a record. Books
-// with no record (status other than "Exists", or no timestamp) are left
-// out. It makes only read-only GETs, one per lastPositionsBatch ASINs.
-func (c *Client) LastListened(ctx context.Context, asins []string) (map[string]time.Time, error) {
-	out := map[string]time.Time{}
+// LastPosition is where and when the account last left off in a book.
+type LastPosition struct {
+	// Status is Audible's own word for the record: "Exists", or
+	// "DoesNotExist" for a book with no position.
+	Status     string
+	PositionMs int64
+	// LastUpdatedRaw is the timestamp exactly as Audible sent it.
+	LastUpdatedRaw string
+	// LastUpdated is LastUpdatedRaw parsed, nil when absent or unreadable.
+	LastUpdated *time.Time
+}
+
+// LastPositions reads the last listened position of each book from
+// Audible's batch last-positions endpoint, one read-only GET per
+// lastPositionsBatch ASINs. The result has an entry for every ASIN whose
+// request was answered, with or without a timestamp; an ASIN missing from
+// it was not answered. On an error it returns the entries answered before
+// the failure, so a caller can tell a failed lookup from a book with no
+// record.
+func (c *Client) LastPositions(ctx context.Context, asins []string) (map[string]LastPosition, error) {
+	out := map[string]LastPosition{}
 	for start := 0; start < len(asins); start += lastPositionsBatch {
-		end := min(start+lastPositionsBatch, len(asins))
-		raw, err := c.sdk.GetLastPositionsRaw(ctx, asins[start:end])
+		batch := asins[start:min(start+lastPositionsBatch, len(asins))]
+		raw, err := c.sdk.GetLastPositionsRaw(ctx, batch)
 		if err != nil {
 			return out, fmt.Errorf("audible last positions: %w", err)
 		}
-		if err := parseLastPositions(raw, out); err != nil {
+		got := map[string]LastPosition{}
+		if err := parseLastPositions(raw, got); err != nil {
 			return out, err
+		}
+		// An ASIN the answer leaves out has no record; it was still answered.
+		for _, a := range batch {
+			p, ok := got[a]
+			if !ok {
+				p = LastPosition{Status: "Missing"}
+			}
+			out[a] = p
 		}
 	}
 	return out, nil
 }
 
-func parseLastPositions(raw []byte, out map[string]time.Time) error {
+func parseLastPositions(raw []byte, out map[string]LastPosition) error {
 	var resp struct {
 		Annots []struct {
 			ASIN string `json:"asin"`
 			LPH  *struct {
 				Status      string `json:"status"`
+				PositionMs  int64  `json:"position_ms"`
 				LastUpdated string `json:"last_updated"`
 			} `json:"last_position_heard"`
 		} `json:"asin_last_position_heard_annots"`
@@ -46,12 +71,14 @@ func parseLastPositions(raw []byte, out map[string]time.Time) error {
 		return fmt.Errorf("decode audible last positions: %w", err)
 	}
 	for _, a := range resp.Annots {
-		if a.LPH == nil || (a.LPH.Status != "" && a.LPH.Status != "Exists") {
-			continue
+		var p LastPosition
+		if a.LPH != nil {
+			p = LastPosition{Status: a.LPH.Status, PositionMs: a.LPH.PositionMs, LastUpdatedRaw: a.LPH.LastUpdated}
+			if p.Status == "" || p.Status == "Exists" {
+				p.LastUpdated = parseLastUpdated(a.LPH.LastUpdated)
+			}
 		}
-		if t := parseLastUpdated(a.LPH.LastUpdated); t != nil {
-			out[a.ASIN] = *t
-		}
+		out[a.ASIN] = p
 	}
 	return nil
 }

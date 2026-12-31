@@ -18,9 +18,11 @@ const finishedPercent = 95
 
 // LastListener is implemented by an Audible client that can tell when
 // books were last listened to. The sync uses it, when present, to date the
-// books whose state changed; without it every book is undated.
+// books whose state changed; without it every book is undated. The result
+// holds an entry for every ASIN whose lookup was answered, with or without
+// a time; a missing ASIN was not answered (see audible.Client.LastPositions).
 type LastListener interface {
-	LastListened(ctx context.Context, asins []string) (map[string]time.Time, error)
+	LastPositions(ctx context.Context, asins []string) (map[string]audible.LastPosition, error)
 }
 
 // nearlyFinished reports whether a book Audible still calls unfinished was
@@ -38,7 +40,9 @@ func completionDate(item audible.LibraryItem) *time.Time {
 		return nil
 	}
 	t := *item.FinishedAt
-	if item.LastListened != nil && item.LastListened.Before(t) && (item.IsFinished || item.PercentComplete >= finishedPercent) {
+	// Only a book heard to the end is backdated: a book marked finished
+	// partway keeps the mark date, whatever Audible's finished flag says.
+	if item.LastListened != nil && item.LastListened.Before(t) && item.PercentComplete >= finishedPercent {
 		t = *item.LastListened
 	}
 	return &t
@@ -124,12 +128,16 @@ func changedSince(item audible.LibraryItem, status state.Status, prior *state.Bo
 }
 
 // dateChanged fills in LastListened for the books whose state changed, with
-// one batched request per few dozen books. A failure leaves them undated,
-// which only makes the rules more careful.
-func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) {
+// one batched request per few dozen books. It returns the ASINs whose
+// lookup failed or wasn't attempted: those books are deferred to the next
+// sync, because an undated book and a failed lookup mean different things
+// (a book heard to 99% in May and marked in December would otherwise be
+// dated December). A book the lookup answered without a time is undated,
+// not deferred.
+func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) (failed map[string]bool) {
 	ll, ok := d.Audible.(LastListener)
 	if !ok {
-		return
+		return nil
 	}
 	var asins []string
 	idx := map[string][]int{}
@@ -148,44 +156,86 @@ func dateChanged(ctx context.Context, d Deps, items []audible.LibraryItem) {
 		idx[item.ASIN] = append(idx[item.ASIN], i)
 	}
 	if len(asins) == 0 {
-		return
+		return nil
 	}
-	times, err := ll.LastListened(ctx, asins)
+	positions, err := ll.LastPositions(ctx, asins)
 	if err != nil {
-		slog.Error("date changed books", "books", len(asins), "error", err)
+		slog.Error("date changed books", "books", len(asins), "answered", len(positions), "error", err)
 	}
-	for asin, t := range times {
-		for _, i := range idx[asin] {
-			t := t
-			items[i].LastListened = &t
+	for _, asin := range asins {
+		p, answered := positions[asin]
+		if !answered {
+			if failed == nil {
+				failed = map[string]bool{}
+			}
+			failed[asin] = true
+			continue
+		}
+		if p.LastUpdated != nil {
+			for _, i := range idx[asin] {
+				t := *p.LastUpdated
+				items[i].LastListened = &t
+			}
 		}
 	}
+	return failed
 }
 
-// startDateBaseline decides a book seen for the first time against the
-// first-sync start date. It returns true when the book was handled (a
-// baseline recorded, or held because it can't be dated) and must not sync.
-func startDateBaseline(d Deps, item audible.LibraryItem, status state.Status) bool {
-	if d.StartDate == nil {
-		return false
-	}
-	activity := item.LastListened
+// baselineOnly reports whether prior was recorded only as a baseline:
+// never written to Hardcover because its activity predated the start date.
+func baselineOnly(prior *state.BookState) bool {
+	return prior != nil && prior.BaselineAt != nil && prior.HardcoverBookID == nil && !prior.Unmatched
+}
+
+// activityDate is when the book's latest activity happened: its effective
+// completion if finished, else its last listen. It falls back to what an
+// earlier sync recorded, since unchanged books aren't dated again.
+func activityDate(item audible.LibraryItem, status state.Status, prior *state.BookState) *time.Time {
 	if status == state.StatusFinished {
-		activity = completionDate(item)
+		if c := completionDate(item); c != nil && (item.LastListened != nil || prior == nil || prior.CompletedAt == nil) {
+			return c
+		}
+		if prior != nil {
+			return prior.CompletedAt
+		}
+		return nil
 	}
+	if item.LastListened != nil || prior == nil {
+		return item.LastListened
+	}
+	return prior.LastListenedAt
+}
+
+// startDateBaseline decides a book seen for the first time, or recorded
+// before only as a baseline, against the first-sync start date. handled is
+// true when the book must not sync now: its activity predates the start
+// date (a baseline is recorded the first time), or it can't be dated (held
+// the first time; a baseline stays a baseline). A baseline whose activity
+// is on or after the start date (the date was moved earlier, or the book
+// was listened to again) returns false and syncs once.
+func startDateBaseline(d Deps, item audible.LibraryItem, status state.Status, prior *state.BookState) (handled, recorded bool) {
+	if d.StartDate == nil {
+		return false, false
+	}
+	activity := activityDate(item, status, prior)
 	if activity == nil {
-		hold(d, item, "no listening date to compare with the start date")
-		return true
+		if prior == nil {
+			hold(d, item, "no listening date to compare with the start date")
+		}
+		return true, false
 	}
 	if !activity.Before(*d.StartDate) {
-		return false
+		return false, false
+	}
+	if prior != nil {
+		return true, false // still before the start date
 	}
 	if err := d.Store.Upsert(state.BookState{
 		ASIN: item.ASIN, Title: item.Title, Author: item.Author, Status: status,
 		PercentComplete: item.PercentComplete, CoverURL: item.CoverURL,
 	}); err != nil {
 		slog.Error("record baseline", "asin", item.ASIN, "error", err)
-		return true
+		return true, false
 	}
 	at := now()
 	e := observe(item, status, nil, nil)
@@ -193,17 +243,17 @@ func startDateBaseline(d Deps, item audible.LibraryItem, status state.Status) bo
 	recordEvidence(d, item.ASIN, e, false)
 	release(d, item.ASIN)
 	slog.Info("baseline: activity before the start date", "asin", item.ASIN, "title", item.Title, "activity", activity.Format(time.DateOnly))
-	return true
+	return true, true
 }
 
-// closeOrder decides whether the open read on a Currently Reading entry is
-// the one an Audible completion closes. ok is false with a reason to hold
-// the book when the order is unknown or the read started after it.
-func closeOrder(existing hardcover.UserBook, completed *time.Time) (ok bool, reason string) {
+// closeOrder decides whether read is the one an Audible completion closes:
+// the same check for a Currently Reading entry's open read and for a
+// tracked re-listen read. ok is false with a reason to hold the book when
+// the order is unknown or the read started after the completion.
+func closeOrder(read *hardcover.Read, completed *time.Time) (ok bool, reason string) {
 	if completed == nil {
 		return false, "finished on Audible with no finish time, so the read it closes is unknown"
 	}
-	read := hardcover.NewestOpen(existing.OpenReads)
 	if read == nil {
 		return false, "finished on Audible, but Hardcover has no open read to close"
 	}

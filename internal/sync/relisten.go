@@ -42,32 +42,25 @@ func isTailReplay(item audible.LibraryItem) bool {
 // new listen comes only from Audible, so progress synced to Hardcover from
 // elsewhere (Kobo, CWA) never starts one. Two cases count:
 //
-//  1. Re-listen after an Audible finish: a reset was seen (the book was
-//     back under relistenRestartPercent, listened to after its last
-//     completion; see observe) and the percent has since crossed it. The
-//     read starts on the day of the reset. A newer Audible finish time
-//     alone never counts: it can be a book marked finished long after it
-//     was heard.
-//  2. First listen after reading elsewhere: Audible never finished the
-//     book (no stamp) and its percent went up since the last sync.
+// A new listen needs a recorded reset: the book was seen under
+// relistenRestartPercent, listened to after its last completion (on
+// Audible, or Hardcover's finish for a book read elsewhere; see observe),
+// and its percent has since crossed it. The read starts on the day of the
+// reset. That holds whether or not Audible ever finished the book. A newer
+// Audible finish time alone never counts: it can be a book marked finished
+// long after it was heard.
 //
-// Weaker evidence on a book Audible finished before (progress without a
-// recorded reset) returns a reason to hold it for a person.
+// Progress past relistenRestartPercent without a recorded reset returns a
+// reason to hold the book for a person, never a new read.
 func relistenStart(item audible.LibraryItem, status state.Status, existing hardcover.UserBook, prior *state.BookState) (startedAt time.Time, ok bool, holdReason string) {
-	if existing.StatusID != hardcover.StatusRead || status != state.StatusInProgress {
+	if existing.StatusID != hardcover.StatusRead || status != state.StatusInProgress || prior == nil || prior.Unmatched {
 		return time.Time{}, false, ""
 	}
-	if item.FinishedAt != nil {
-		if prior != nil && prior.ResetSeenAt != nil && item.PercentComplete > relistenRestartPercent {
-			return *prior.ResetSeenAt, true, ""
-		}
-		if prior != nil && item.PercentComplete > relistenRestartPercent && item.PercentComplete > prior.PercentComplete {
-			return time.Time{}, false, "listening again on a finished book, but no restart from the beginning was seen"
-		}
-		return time.Time{}, false, ""
+	if prior.ResetSeenAt != nil && item.PercentComplete > relistenRestartPercent {
+		return *prior.ResetSeenAt, true, ""
 	}
-	if prior != nil && !prior.Unmatched && item.PercentComplete > prior.PercentComplete {
-		return now(), true, ""
+	if item.PercentComplete > relistenRestartPercent && item.PercentComplete > prior.PercentComplete {
+		return time.Time{}, false, "listening on a book that is Read on Hardcover, but no start from the beginning was seen"
 	}
 	return time.Time{}, false, ""
 }
@@ -104,10 +97,15 @@ func continueRelisten(ctx context.Context, d Deps, item audible.LibraryItem, sta
 		return false
 	}
 	if status == state.StatusFinished {
-		finishedAt := now()
-		if c := completionDate(item); c != nil {
-			finishedAt = *c
+		// The same order check as for any open read: an undated completion,
+		// a read with no start date, or one started after the completion is
+		// held, and the read stays tracked.
+		completed := completionDate(item)
+		if ok, why := closeOrder(&existing.OpenReads[i], completed); !ok {
+			hold(d, item, why)
+			return false
 		}
+		finishedAt := *completed
 		if err := d.Hardcover.FinishRead(ctx, readID, finishedAt); err != nil {
 			slog.Error("finish hardcover re-listen", "asin", item.ASIN, "read_id", readID, "error", err)
 			return false
@@ -209,7 +207,7 @@ func finishCurrentlyReading(ctx context.Context, d Deps, item audible.LibraryIte
 		persist(d, item, status, item.PercentComplete, bookID, nil)
 		return false
 	}
-	if ok, why := closeOrder(existing, completed); !ok {
+	if ok, why := closeOrder(hardcover.NewestOpen(existing.OpenReads), completed); !ok {
 		hold(d, item, why)
 		return false
 	}

@@ -93,7 +93,9 @@ func TestRelisten_StartTriggers(t *testing.T) {
 		{"jump back mid-book after sleeping past the end", relistenItem(60, false, restart), readBook("2026-06-27"), nil, 0},
 		{"Audible timestamp older than Hardcover finish", relistenItem(2, false, ptrTime("2026-01-01T00:00:00Z")), readBook("2026-06-27"), nil, 0},
 		{"tail replay near the end stays finished", relistenItem(99.5, false, restart), readBook("2026-06-27"), nil, 0},
-		{"first listen after print read: percent went up", relistenItem(15, false, nil), readBook("2026-06-27"), baseline, 1},
+		// Without a recorded start from the beginning, progress alone is
+		// held for a person, never a new read.
+		{"first listen after print read: percent went up, no start seen", relistenItem(15, false, nil), readBook("2026-06-27"), baseline, 0},
 		{"finished on Kobo, Audible not moving", relistenItem(10, false, nil), readBook("2026-06-27"), baseline, 0},
 		{"no baseline yet on fresh state", relistenItem(15, false, nil), readBook("2026-06-27"), nil, 0},
 		{"currently reading on Hardcover is never a re-listen", relistenItem(2, false, restart),
