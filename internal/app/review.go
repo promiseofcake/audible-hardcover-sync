@@ -15,7 +15,6 @@ import (
 	"github.com/kbuechl/audible-hardcover-sync/internal/hardcover"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/state"
-	syncpkg "github.com/kbuechl/audible-hardcover-sync/internal/sync"
 )
 
 // Review list filters.
@@ -87,7 +86,7 @@ func (a *App) waitingBooks() ([]state.ReviewBook, error) {
 	}
 	var out []state.ReviewBook
 	for _, b := range undecided {
-		if syncpkg.Waiting(p.SyncMode, b) {
+		if policyOf(p).Waiting(b) {
 			out = append(out, b)
 		}
 	}
@@ -124,7 +123,7 @@ func (a *App) HiddenFromMatches(asins []string) (map[string]bool, error) {
 		if rb != nil {
 			b = *rb
 		}
-		if b.Decision == state.DecisionNotWanted || b.KidsShared || syncpkg.Waiting(p.SyncMode, b) {
+		if b.Decision == state.DecisionNotWanted || policyOf(p).Waiting(b) {
 			hidden[asin] = true
 		}
 	}
