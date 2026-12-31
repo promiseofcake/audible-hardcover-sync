@@ -6,13 +6,13 @@ Status: investigation, Dec 31 2026. No code in this change. Main design document
 
 Treat Audible as one source of reading activity, not as the truth about Hardcover. Publish changes that Audible's own state shows happened, and leave Hardcover's state alone otherwise.
 
-Upstream already does most of this. It compares each book with the state it last synced (`sync_state`), skips unchanged books, never lowers progress, never downgrades a status, and never edits an entry it didn't create apart from moving progress forward. So the simplest viable design is snapshot-based change detection (Strategy B), formalised and with three gaps closed:
+Upstream already does most of this. It compares each book with the state it last synced (`sync_state`), skips unchanged books, never lowers progress, never downgrades a status, and never edits an entry it didn't create apart from moving progress forward. The design keeps that snapshot comparison to find what changed, and, now that the batch timestamp endpoint is confirmed, dates each change with Audible's last-listened time (Strategy C, hybrid). It closes three gaps:
 
 1. **First run is an implicit historical import.** The first sync writes every started or finished book. It should start from a date you choose (decided Dec 31), with a preview.
 2. **An old Audible completion can close a newer read.** A book first seen as finished on Audible, while Hardcover has it Currently Reading (say from Audiobookshelf), is moved to Read with Audible's old finish date. A completion should only close a read known to have started before it; unknown order goes to review.
 3. **Rereads rest on weak evidence.** A drop then a small rise can be a seek. Reopening a finished book needs a second finish or a reset that crosses 10% upward; anything weaker goes to review.
 
-Audible exposes one reliable activity timestamp in today's library call, `finished_at_timestamp`. It has a per-book last-listened timestamp (`last_position_heard.last_updated`) only through a separate per-book content call. That makes a cheap hybrid possible later: the snapshot finds the few books that changed, and only those cost an extra call to date the activity. I don't recommend building the hybrid until the benchmark and live checks show the snapshot is not enough.
+Audible's library call carries `finished_at_timestamp`, which the live check showed is often a "mark as finished" time. The last-listened time (`last_position_heard.last_updated`) comes from a batch endpoint that returns many books per request, so the snapshot finds the books that changed and one or two batch requests per run date them.
 
 ## 1. Audiobookshelf Hardcover Sync v5.0.0 (verified against source)
 
@@ -109,25 +109,35 @@ Not available: listening sessions, per-device sync times, explicit reset events.
 | State | None new | Existing tables | One timestamp per book |
 | Depends on unverified API | Yes | No | Partly |
 
-Recommendation: **B now, C later only if needed.** B needs no new API and little new state, matches upstream's model, and its known blind spots (ordering against other writers, resets) are narrow once the rules below are in place. C's extra cost scales with changes, not library size, so it stays affordable if the benchmark shows B misses real cases.
+Recommendation: **C (hybrid).** The argument for B alone was the cost of one request per book. The live check (section 2) showed the batch endpoint returns last-listened times for many books in one request, so dating every changed book costs one or two requests per run. B's blind spots matter in practice: finish times that are mark times, and resets that need dated evidence. B's comparison stays as the change detector; C adds dates. If the batch endpoint fails or a book has no record, the book is treated as undated (rules 1, 5 and 6 send undated cases to review).
 
-## 5. Proposed activity detection (Strategy B)
+## 5. Proposed activity detection (Strategy C)
 
-Per book, each sync. `S` is the last synced state (what this app last confirmed Hardcover reflects, or the baseline), `O` the observed Audible state, `H` the Hardcover entry as read in this run.
+Per book, each sync. `S` is the last synced state (what this app last confirmed Hardcover reflects, or the baseline), `O` the observed Audible state, `H` the Hardcover entry as read in this run. For every book whose `O` differs from `S`, the run reads `O.lastListened` from the batch endpoint.
+
+Two dates are kept apart:
+
+- **Mark time** (`O.markedAt`): Audible's `finished_at_timestamp`, when the book was marked or played to the end.
+- **Effective completion** (`O.completedAt`): `O.lastListened` when that is earlier than the mark time and the book reached 95% or more (listened to the end, marked later); otherwise the mark time. When the mark time is missing, there is none.
+
+The effective completion is the only date used for ordering against Hardcover, for the start-date cutoff (section 6) and for reread detection. The mark time is stored but orders nothing.
 
 1. **No `S` (never synced):** date the book against the start date (section 6). Before it: record `O` as the baseline, no write. On or after it: plan the write. Undated: list for review, no write.
 2. **`O` equals `S`:** no write. Hardcover may have moved on; never restore our old view.
 3. **Progress up (`O.percent > S.percent`):** write `O` to `H`'s open read only if it is above the progress just read from `H` (`H.read.progress`). The guarantee is scoped to that observation; see section 7 for what remains.
-4. **Progress down, not finished:** a reset or a seek back; the two can't be told apart (80% → 65% → 66% may be a seek). Record `O` as the new `S`, no write. Later rises write only under rule 3, so nothing on Hardcover goes backwards.
-5. **Newly finished** (`O.finished` and not `S.finished`, or `O.finishedAt` newer than `S.finishedAt`). The **finish date** is the last-listened time when that is earlier than `O.finishedAt` and the book was at 95% or more (listened to the end, marked finished later); otherwise `O.finishedAt`. A book at 95% or more with a finish stamp counts as finished even when Audible reports `is_finished: false` (upstream's tail rule, widened from "within 5 minutes of the end"). Close `H`'s open read only when the order is known:
-   - the read started before the finish date → close it with that date;
+4. **Progress down, not finished:** a reset or a seek back; the two can't be told apart (80% → 65% → 66% may be a seek). Record `O.percent` as the new `S.percent`, no write; `S.completedAt` is kept, and a drop below 10% after a completion also records `S.resetSeenAt` (rule 6 needs both). Later rises write only under rule 3, so nothing on Hardcover goes backwards.
+5. **Newly finished** (`O.finished` and not `S.finished`). A book at 95% or more with a mark time counts as finished even when Audible reports `is_finished: false` (upstream's tail rule, widened from "within 5 minutes of the end"). A newer mark time on a book already finished in `S` is not a new finish (rule 6 decides). Close `H`'s open read only when the order is known:
+   - the read started before `O.completedAt` → close it with that date;
    - the read started after it → leave `H` alone; list "finished on Audible, still reading elsewhere";
-   - the read has no start date, or `O.finishedAt` is missing → order unknown → **review**, no write, unless the action log shows this app opened that read (then it is ours to close).
-   - no open read and `H` is Want to Read or absent → today's rules (promote or insert with Audible's date).
-6. **Hardcover Read or DNF** is reopened (a new read) only on strong evidence of a re-listen:
-   - `O.finishedAt` is newer than `H`'s last finish date (a second finish on Audible), or
-   - the book was finished in `S`, is now unfinished, and its percent **crossed** 10% upward between two observations (seen below 10%, then at or above it). Being above 10% after a drop is not enough.
-   - Anything weaker (a drop, a partial rise, no finish date on either side) goes to **review** with the evidence, never a write.
+   - the read has no start date, or there is no effective completion → order unknown → **review**, no write. Which app opened the read doesn't decide it: an action log proves who opened a read, not which listening cycle an undated completion belongs to.
+   - `H` already has a finish on or after `O.completedAt` minus a day → nothing to do (already recorded, by this app, ABS or by hand).
+   - no open read and `H` is Want to Read or absent → today's rules (promote or insert with `O.completedAt`).
+6. **Hardcover Read or DNF** is reopened (a new read) only on evidence of a **distinct listening cycle**: listening after the last completion, starting from near the beginning. That needs all of:
+   - `S.completedAt` is set (the book was finished before), and stays set through drops (see the persisted-state table below);
+   - a **reset was seen**: the book was observed below 10% after `S.completedAt` (`S.resetSeenAt` set), with `O.lastListened` after `S.completedAt`;
+   - the percent then **crossed** 10% upward (from the recorded reset, not just "above 10%").
+   - A second finish counts only if its **effective completion** is newer than `S.completedAt` and a reset was seen in between. A newer mark time alone (marking a book finished long after listening) is never a new cycle.
+   - Anything weaker (a drop that never went below 10%, a partial rise, a new mark time, missing dates) goes to **review** with the evidence, never a write.
 7. **Edition:** never changed by progress or completion writes (an edition move is its own planned operation, design doc recommendation 7).
 
 ### What each outcome does to `S`
@@ -136,9 +146,24 @@ Per book, each sync. `S` is the last synced state (what this app last confirmed 
 | --- | --- | --- |
 | Baseline (before start date) | No write | Set to `O`, `baseline_at` = now |
 | Intentional skip (rule 2, 4, `H` already ahead, edition mismatch) | No write | Set to `O`: the change is consumed on purpose, with the reason logged |
-| Sent to review (rules 1, 5, 6) | No write | **Unchanged**: re-evaluated next run until someone decides |
+| Sent to review (rules 1, 5, 6) | No write | **Unchanged** except the evidence fields below, which are always recorded: re-evaluated next run until someone decides |
 | Write confirmed | Written | Set to `O` |
 | Write failed, timed out or quota hit | Unknown | **Unchanged**: the change stays pending |
+
+`S` holds, per book: `status`, `percent`, `completedAt` (last effective completion synced or baselined), `markedAt`, `resetSeenAt` and `lastListened`. Evidence fields (`completedAt`, `resetSeenAt`, `lastListened`) are written on every observation that sets them, whatever the outcome, so a review or a restart never loses them. `completedAt` is only replaced by a newer effective completion, never cleared by a drop.
+
+Reread sequence, with the state persisted after each run (a restart between runs changes nothing, because all of it is in SQLite):
+
+| Run | Audible | Hardcover | Action | Persisted `S` |
+| --- | --- | --- | --- | --- |
+| 1 | finished, completed May 2 | Read, finished May 2 | none (already recorded) | finished, 100%, completedAt May 2 |
+| 2 | 5%, last listened Jun 10 | Read | no write; reset seen | in progress, 5%, completedAt May 2, resetSeenAt Jun 10 |
+| (restart) | | | | unchanged |
+| 3 | 12%, last listened Jun 14 | Read | open a new read at 12% (crossed 10% after a reset) | in progress, 12%, completedAt May 2, resetSeenAt cleared once the read is confirmed |
+
+Negative controls: 80% → 65% → 66% on an unfinished book has no `completedAt`, so rule 6 never applies; 65% and 66% are skips (Hardcover already has 80%). A finished book that drops to 65% never sets `resetSeenAt` (65% is not below 10%), so 70% later is a review item, not a reread.
+
+Late mark, no reread: May, listened to 99% (`lastListened` May 20); Hardcover records a May finish (by ABS, by hand, or by this app). December, the book is marked finished on Audible (mark time Dec 1). Effective completion = May 20, not newer than `S.completedAt` (or within a day of Hardcover's finish), no reset seen: **zero new reads**, and the start-date cutoff sees May 20, so an October start date excludes it.
 
 Example: a book baselined at 20% (`S` = 20). Audible shows 25%, `H` shows 20%: plan "progress 25%". The write times out, so `S` stays 20. Next run, Audible still 25%: re-read `H`. If `H` shows 25%, the write landed: set `S` = 25, no write. If `H` shows 20%, write again. If Audible has moved to 30% meanwhile, write 30%. The failed attempt never consumes the change.
 
@@ -148,7 +173,7 @@ Decided Dec 31: the first sync starts from a **start date** you choose. Activity
 
 How each book is dated against the start date:
 
-- **Finished:** `listening_status.finished_at_timestamp`, already in the library call.
+- **Finished:** its effective completion (section 5): the last-listened time when the book reached 95% or more and was marked later, else the mark time.
 - **In progress:** the book's last-listened time, `last_position_heard.last_updated`, read on the first run only through the batch endpoint `GET /1.0/annotations/lastpositions?asins=…` (a few requests for a whole library), falling back to the per-book content metadata call. Checked live on Dec 31 (section 2).
 - **Not started:** nothing to write.
 - **No date available** (the call fails, the field is missing, or the value can't be parsed): the book is listed for review on the preview with its percent and the reason, and is not written until you include it. The run never guesses.
@@ -175,7 +200,7 @@ What remains, and is documented as a limitation:
 
 ## 8. Persistence
 
-No new tables. On `sync_state`: `baseline_at` (set when a book is recorded without a write, so rule 1 can tell baseline books from synced ones) and `finished_at` (the Audible finish time last synced, for rules 5 and 6). Review items reuse `review_books` with a reason. The start date is a setting. Optional for C: `review_books.last_listened_at`. Upstream's `sync_state` and `review_books` already separate synced from observed.
+No new tables. On `sync_state`: `baseline_at`, `completed_at` (effective completion), `marked_at` (Audible's mark time), `reset_seen_at` and `last_listened_at`. Evidence columns are written on every observation that sets them (section 5), so reviews, failed writes and restarts never lose them; `completed_at` is replaced only by a newer effective completion. Review items reuse `review_books` with a reason. The start date is a setting.
 
 ## 9. Configuration
 
@@ -197,7 +222,7 @@ No activity window: Audible has no sessions to window. Existing installs stay on
 
 ## 11. Request cost
 
-B adds no Audible or Hardcover requests during normal syncs; it removes writes, since baseline books are never written. The first run adds a few Audible requests, once, to date in-progress books through the batch endpoint. C, if ever built, adds one Audible request per changed book per sync. An import from an earlier date costs what today's first sync costs, once, on request.
+Each run makes one batch request for the books whose snapshot changed, split if the endpoint caps the number of ASINs per request (5 were tested; the cap is unknown). Unchanged books cost nothing. Typical runs: 0 to 2 extra Audible requests. The first run dates every started or finished book against the start date in a few batch requests. No extra Hardcover requests; baseline and skipped books remove writes.
 
 ## 12. Tests
 
@@ -209,25 +234,28 @@ Plan-level tests (design doc recommendation 4), with user-book state in the benc
 - baselined at 20%, Audible 25%, write times out; next run with `H` at 25% (record, no write), at 20% (write again), and Audible at 30% (write 30%);
 - an intentional skip consumes the change; a review item doesn't;
 - old completion vs newer open read; newly observed completion;
-- completion with no start date on the open read; completion with no Audible finish time; both missing; the read opened by this app (closes);
-- listened to 99% in May, marked finished Dec 1: finish date is May (the last-listened time), and the read is ordered against May; several books marked finished seconds apart each keep their own listening date; a book marked finished at 40% keeps the mark date;
-- drop 80% → 65% → 66% (no write); finished book reset to 5% then 12% (reopen); finished book at 65% (review, no reopen);
-- second finish on Audible newer than Hardcover's last finish (reopen and finish);
+- completion with no start date on the open read; completion with no Audible finish time; both missing; the read opened by this app (still review: ownership doesn't place the completion);
+- listened to 99% in May, Hardcover finished in May, marked finished on Audible Dec 1: zero new reads, and an Oct 1 start date excludes it; several books marked finished seconds apart each keep their own listening date; a book marked finished at 40% keeps the mark date;
+- drop 80% → 65% → 66% on an unfinished book (no write, no reread);
+- finished → 5% → 12% (reopen), with the process restarted at 5% (state reloaded from SQLite, same result);
+- finished → 65% → 70% (review, no reopen); finished → 5% with last-listened before the completion (no reset seen);
+- batch endpoint down: changed books are undated and go to review where a date decides;
+- second finish with a reset in between and an effective completion newer than the last (new read, finished); a newer mark time without a reset (nothing);
 - manual edition kept; another app advanced progress;
 - the read-then-write race, as a documented failing scenario.
 
 ## 13. Known limitations
 
-- No listening timestamps without an extra call, so ordering against other writers is approximate.
-- A reset and a long seek backwards can't be told apart; both just become the new baseline.
+- A reset and a long seek backwards can't be told apart above 10%; both just become the new progress baseline.
 - The read-then-write race in section 7: a lower value can land after a higher one.
 - Books whose completion order is unknown wait for a person.
+- The batch endpoint is undocumented; its per-request cap and long-term stability are unknown.
 
 ## 14. Recommended approach and upstream fit
 
 1. Fix rule 5 (old completion closing a newer read; unknown order to review) as a small upstream bug fix: clear standalone value.
-2. Add the first-run start date, with its preview and per-book dating, as one upstream PR after the plan/dry-run refactor (design doc roadmap step 11), once the live check in section 6 confirms `last_updated`.
+2. Add batch dating (effective completion and last-listened time) and the first-run start date, with its preview, as one upstream PR after the plan/dry-run refactor (design doc roadmap step 11).
 3. Add the re-listen rules (rule 6) with tests.
-4. Revisit the hybrid only with benchmark or live evidence.
+4. Keep the probe (PR #12) as a manual check for the batch endpoint's shape.
 
 Each is small and testable, and none needs new infrastructure.
