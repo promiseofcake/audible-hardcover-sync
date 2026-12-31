@@ -8,7 +8,7 @@ Treat Audible as one source of reading activity, not as the truth about Hardcove
 
 Upstream already does most of this. It compares each book with the state it last synced (`sync_state`), skips unchanged books, never lowers progress, never downgrades a status, and never edits an entry it didn't create apart from moving progress forward. So the simplest viable design is snapshot-based change detection (Strategy B), formalised and with three gaps closed:
 
-1. **First run is an implicit historical import.** The first sync writes every started or finished book. It should establish a baseline and offer historical import as a separate, previewable step.
+1. **First run is an implicit historical import.** The first sync writes every started or finished book. It should start from a date you choose (decided Dec 31), with a preview.
 2. **An old Audible completion can close a newer read.** A book first seen as finished on Audible, while Hardcover has it Currently Reading (say from Audiobookshelf), is moved to Read with Audible's old finish date. A completion should only close a read when Audible's `finished_at_timestamp` is after that read started.
 3. **A reset without finishing goes unseen.** Progress that drops (a restart from the beginning) is ignored until it passes the last synced percent.
 
@@ -105,7 +105,7 @@ Recommendation: **B now, C later only if needed.** B needs no new API and little
 
 Per book, each sync, with `S` = last synced state, `O` = observed Audible state, `H` = Hardcover entry:
 
-1. **No `S` (never synced):** baseline. Record `O` as synced without writing, unless historical import is on for this run (section 6) or the book is new activity by its own evidence (finish stamp after the baseline time).
+1. **No `S` (never synced):** date the book against the start date (section 6). Before it: record `O` as the baseline without writing. On or after it: plan the write. Undated: list for review.
 2. **`O` equals `S`:** no write (today's rule). Hardcover may have moved on; never restore our old view.
 3. **Progress up (`O.percent > S.percent`):** raise progress on `H`'s open read only, never past `H`'s own progress backwards (today's rule).
 4. **Newly finished (`O.finished` and not `S.finished`, or a newer finish stamp):** close the open read only if it started before `O.finishedAt` (or has no start). If `H` has a read started after it, leave `H` alone and list the book as "finished on Audible, still reading elsewhere".
@@ -115,11 +115,22 @@ Per book, each sync, with `S` = last synced state, `O` = observed Audible state,
 
 `S` advances only after the write it implies succeeds, so a failed write is retried and never silently lost. Observation (`review_books`) and sync (`sync_state`) stay separate, as they are today.
 
-## 6. First run and historical import
+## 6. First run, start date and historical import
 
-- New installs default to **baseline**: the first sync matches books and records state, and writes only books with activity after the install (a finish stamp after the first sync, or progress that rises afterwards).
-- **Historical import** is explicit: `sync-tool sync --import-history --dry-run` (and a button with a preview) plans inserts, finish dates and ratings for everything Audible has, under today's never-overwrite rules, and applies on confirm.
-- **Existing installs** keep today's behavior: their `sync_state` is already the baseline.
+Decided Dec 31: the first sync starts from a **start date** you choose. Activity before it is recorded as a baseline and not written; activity on or after it is written under the usual never-overwrite rules. The default is the day of install (start fresh). A date far in the past imports everything, which is today's behavior.
+
+How each book is dated against the start date:
+
+- **Finished:** `listening_status.finished_at_timestamp`, already in the library call.
+- **In progress:** the book's last-listened time, `last_position_heard.last_updated`, read once per in-progress book on the first run only. The vendored client already calls `GET /1.0/content/{asin}/metadata` for chapters; the same call with the `last_position_heard` response group should return it (seen in a captured response, not yet checked live).
+- **Not started:** nothing to write.
+- **No date available** (the call fails, the field is missing, or the value can't be parsed): the book is listed for review on the preview with its percent and the reason, and is not written until you include it. The run never guesses.
+
+The first run is always a preview first: `sync-tool sync --since 2026-06-01 --dry-run` or the first-run page lists what will be written, what falls before the date and what couldn't be dated. You can run it again later with an earlier date to import more; books already synced are skipped.
+
+Existing installs keep today's behavior: their `sync_state` is already the baseline.
+
+Before building this, one read-only live check on your library: does `last_updated` exist for in-progress books, what time zone is it in, and does it move on a manual "mark as finished" or a scrub without listening?
 
 ## 7. Multi-writer policy
 
@@ -142,7 +153,7 @@ Keep it to one choice until the signals are verified:
 ```yaml
 sync:
   progress_policy: standard   # standard (today) | changes_only (rules above) | off (library only)
-  historical_import: manual   # first run writes nothing old unless asked
+  start_date: install         # first sync writes activity on or after this date (install day by default)
 ```
 
 No activity window: Audible has no sessions to window. Existing installs stay on `standard`.
@@ -155,11 +166,11 @@ No activity window: Audible has no sessions to window. Existing installs stay on
 
 ## 11. Request cost
 
-B adds no Audible or Hardcover requests; it removes writes, since baseline books are never written. C adds one Audible request per changed book per sync (typically a handful). Historical import costs what today's first sync costs, once, on request.
+B adds no Audible or Hardcover requests during normal syncs; it removes writes, since baseline books are never written. The first run adds one Audible request per in-progress book, once, to date it against the start date (for most libraries a few dozen). C, if ever built, adds one Audible request per changed book per sync. An import from an earlier date costs what today's first sync costs, once, on request.
 
 ## 12. Tests
 
-Plan-level tests (design doc recommendation 4) for each row of the scenario table: unchanged progress; first discovery with history (baseline vs import); Audible 20% and Hardcover 60%; Audible 80% and Hardcover 60%; old completion vs newer open read; newly observed completion; manual edition kept; another app advanced progress; progress drop then rise; a failed write then retry; a timed-out write; no timestamps. The benchmark's fake Hardcover gains user-book state for these.
+Plan-level tests (design doc recommendation 4) for each row of the scenario table: unchanged progress; first discovery with history (before the start date, after it, undated); Audible 20% and Hardcover 60%; Audible 80% and Hardcover 60%; old completion vs newer open read; newly observed completion; manual edition kept; another app advanced progress; progress drop then rise; a failed write then retry; a timed-out write; no timestamps. The benchmark's fake Hardcover gains user-book state for these.
 
 ## 13. Known limitations
 
@@ -170,7 +181,7 @@ Plan-level tests (design doc recommendation 4) for each row of the scenario tabl
 ## 14. Recommended approach and upstream fit
 
 1. Fix rule 4 (old completion closing a newer read) as a small upstream bug fix: clear standalone value.
-2. Add baseline-first-run and explicit historical import as one upstream PR, after the plan/dry-run refactor (design doc roadmap step 11), since import needs a preview.
+2. Add the first-run start date, with its preview and per-book dating, as one upstream PR after the plan/dry-run refactor (design doc roadmap step 11), once the live check in section 6 confirms `last_updated`.
 3. Add the reset rule with tests.
 4. Revisit the hybrid only with benchmark or live evidence.
 
