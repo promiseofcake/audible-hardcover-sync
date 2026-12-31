@@ -59,6 +59,11 @@ type Book struct {
 	// Populated only when the "origin_asin" response group is requested.
 	OriginType string `json:"origin_type"`
 
+	// ProfileSharing lists the profiles the book is shared with, such as
+	// a kids profile. Undocumented: populated only when the
+	// "profile_sharing" response group is requested.
+	ProfileSharing *ProfileSharing `json:"profile_sharing,omitempty"`
+
 	// ListeningStatus captures listening progress data from the
 	// "listening_status" response group, including the timestamp when
 	// the user finished the book. Populated only when the
@@ -72,6 +77,18 @@ type Book struct {
 	// "provided_review" response group. Populated only when that response
 	// group is requested AND the user has actually left a review/rating.
 	ProvidedReview *ProvidedReview `json:"provided_review,omitempty"`
+}
+
+// ProfileSharing is the undocumented "profile_sharing" response group.
+type ProfileSharing struct {
+	PromotableFor []SharingEntity `json:"promotable_for"`
+}
+
+// SharingEntity is one profile in ProfileSharing, e.g. EntityType
+// "PERSON" with EntitySubType "CHILD" for a kids profile.
+type SharingEntity struct {
+	EntityType    string `json:"entityType"`
+	EntitySubType string `json:"entitySubType"`
 }
 
 // ListeningStatus holds listening progress data returned by the
@@ -211,6 +228,7 @@ func (b *Book) UnmarshalJSON(data []byte) error {
 		ListeningStatus     ListeningStatus `json:"listening_status,omitempty"`
 		LibraryStatus       LibraryStatus   `json:"library_status,omitempty"`
 		ProvidedReview      *ProvidedReview `json:"provided_review,omitempty"`
+		ProfileSharing      *ProfileSharing `json:"profile_sharing,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -242,6 +260,7 @@ func (b *Book) UnmarshalJSON(data []byte) error {
 	b.ListeningStatus = raw.ListeningStatus
 	b.LibraryStatus = raw.LibraryStatus
 	b.ProvidedReview = raw.ProvidedReview
+	b.ProfileSharing = raw.ProfileSharing
 
 	// Initialize identifier fields before classification.
 	b.ASIN, b.ISBN10, b.ISBN13, b.OtherID = "", "", "", ""

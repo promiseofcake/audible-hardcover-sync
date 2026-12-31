@@ -62,7 +62,7 @@ const originTypeSharing = "Sharing"
 // rather than merges, so the defaults must be repeated here explicitly).
 var responseGroups = slices.Concat(audiblesdk.DefaultResponseGroups, []string{
 	"listening_status", "percent_complete", "is_finished", "provided_review",
-	"origin_asin",
+	"origin_asin", "profile_sharing",
 })
 
 type Client struct {
@@ -168,14 +168,21 @@ func toLibraryItem(b audiblesdk.Book) LibraryItem {
 	}
 }
 
-// kidsShared reports whether b is shared with a kids profile.
-//
-// Audible's documented library response groups have no field for this
-// (the "Share to Kids Profile" action exists only in the app and on the
-// website), so the field has to be read off a real library first with
-// tools/probe-sharing. Until that is done this reports false and no book
-// is skipped for it.
+// kidsShared reports whether b is shared with a kids profile: its
+// undocumented "profile_sharing" group lists a CHILD profile. Read off a
+// real library with tools/probe-sharing on 2026-12-31: 57 of 236 books
+// listed one, including every book the account holder named as shared,
+// and they confirmed about 57 were shared. Every other book had an empty
+// list.
 func kidsShared(b audiblesdk.Book) bool {
+	if b.ProfileSharing == nil {
+		return false
+	}
+	for _, e := range b.ProfileSharing.PromotableFor {
+		if strings.EqualFold(e.EntitySubType, "CHILD") {
+			return true
+		}
+	}
 	return false
 }
 
