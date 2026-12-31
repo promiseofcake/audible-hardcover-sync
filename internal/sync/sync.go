@@ -75,6 +75,11 @@ type Deps struct {
 	// FinishedNotify queues a message for each book the sync marks finished
 	// on Hardcover; NotifyFinished sends it.
 	FinishedNotify bool
+	// StartDate, when set, is the first-sync start date: a book seen for
+	// the first time whose activity predates it is recorded as a baseline
+	// and not written to Hardcover. Nil syncs everything (installs from
+	// before start dates existed).
+	StartDate *time.Time
 }
 
 // Result summarizes the outcome of a sync pass.
@@ -85,6 +90,8 @@ type Result struct {
 	Errored   int
 	Waiting   int // held for the user's review
 	Skipped   int // Not wanted, or shared under skip_shared
+	Held      int // activity the sync couldn't place, left for a person
+	Baseline  int // first seen with activity before the start date
 }
 
 // Run performs one sync pass: for each Audible library item, it computes
@@ -123,6 +130,10 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 	}
 
 	var newlyUnmatched []state.BookState
+	runStart := now().Add(-time.Second)
+
+	// Date the books whose state changed (one request per few dozen).
+	dateChanged(ctx, d, items)
 
 	for _, item := range items {
 		status, statusID, ok := desiredStatus(item)
@@ -135,6 +146,17 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			slog.Error("read prior state", "asin", item.ASIN, "error", err)
 			result.Errored++
 			continue
+		}
+		// Evidence is kept whatever happens to the book next, so a skip,
+		// a review or a restart never loses a completion or a reset.
+		if prior != nil {
+			var hcCompleted *time.Time
+			if prior.HardcoverBookID != nil {
+				hcCompleted = userBooks[*prior.HardcoverBookID].LastReadDate
+			}
+			e := observe(item, status, prior, hcCompleted)
+			recordEvidence(d, item.ASIN, e, false)
+			apply(prior, e)
 		}
 
 		// Every book the sync would act on is listed for review, and held
@@ -149,6 +171,13 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 				result.Waiting++
 			} else {
 				result.Skipped++
+			}
+			continue
+		}
+
+		if prior == nil && startDateBaseline(d, item, status) {
+			if bs, _ := d.Store.Get(item.ASIN); bs != nil && bs.BaselineAt != nil {
+				result.Baseline++
 			}
 			continue
 		}
@@ -205,7 +234,12 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 		// and re-listens, which add a new read (see syncExisting).
 		if existing, hasExisting := userBooks[bookID]; hasExisting {
 			markSynced(d, item, rb)
-			if syncExisting(ctx, d, item, status, existing, prior, bookID) {
+			changed := syncExisting(ctx, d, item, status, existing, prior, bookID)
+			if prior == nil {
+				// First sight of the book: its evidence starts here.
+				recordEvidence(d, item.ASIN, observe(item, status, nil, existing.LastReadDate), false)
+			}
+			if changed {
 				result.Synced++
 				// The only write for a book finished on Audible is the
 				// finish itself. Only a promotion sends Audible's rating.
@@ -224,7 +258,7 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 		// Only set for finished books — in-progress books have no end date.
 		var userDate *time.Time
 		if status == state.StatusFinished {
-			userDate = item.FinishedAt
+			userDate = completionDate(item)
 		}
 
 		// New book — insert it with status, edition, date, and rating.
@@ -288,7 +322,17 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 			result.Errored++
 			continue
 		}
+		recordEvidence(d, item.ASIN, observe(item, status, nil, nil), false)
+		release(d, item.ASIN)
 		result.Synced++
+	}
+
+	if held, err := d.Store.Held(); err == nil {
+		for _, h := range held {
+			if !h.HeldAt.Before(runStart.Truncate(time.Second)) {
+				result.Held++
+			}
+		}
 	}
 
 	if len(newlyUnmatched) > 0 {
@@ -308,7 +352,7 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 
 func desiredStatus(item audible.LibraryItem) (status state.Status, statusID int, ok bool) {
 	switch {
-	case item.IsFinished, isTailReplay(item):
+	case item.IsFinished, isTailReplay(item), nearlyFinished(item):
 		return state.StatusFinished, hardcover.StatusRead, true
 	case item.PercentComplete > 0:
 		return state.StatusInProgress, hardcover.StatusCurrentlyReading, true

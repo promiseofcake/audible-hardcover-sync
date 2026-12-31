@@ -750,3 +750,12 @@ func (c *Client) doDownloadRequest(ctx context.Context, downloadURL string) (*ht
 	}
 	return dlClient.Do(req)
 }
+
+// GetLastPositionsRaw returns the raw response of the batch last-positions
+// endpoint for the given ASINs: {"asin_last_position_heard_annots": [{"asin",
+// "last_position_heard": {"last_updated", "position_ms", "status"}}]}. It is
+// a read-only GET.
+func (c *Client) GetLastPositionsRaw(ctx context.Context, asins []string) ([]byte, error) {
+	params := url.Values{"asins": []string{strings.Join(asins, ",")}}
+	return c.doAPIRequest(ctx, "GET", "/1.0/annotations/lastpositions?"+params.Encode(), "")
+}
