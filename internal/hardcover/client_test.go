@@ -63,7 +63,7 @@ func TestClient_Me(t *testing.T) {
 func TestClient_FindBookByISBN_Found(t *testing.T) {
 	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
 		return map[string]any{"editions": []map[string]any{
-			{"book_id": 777, "book": map[string]any{"default_audio_edition_id": 999}},
+			{"book_id": 777, "id": 999, "reading_format_id": 2},
 		}}, nil
 	})
 
@@ -75,32 +75,29 @@ func TestClient_FindBookByISBN_Found(t *testing.T) {
 		t.Errorf("FindBookByISBN() = (%+v, %v), want BookID 777", match, found)
 	}
 	if match.EditionID == nil || *match.EditionID != 999 {
-		t.Errorf("FindBookByISBN() EditionID = %v, want 999 (book.default_audio_edition_id)", match.EditionID)
+		t.Errorf("FindBookByISBN() EditionID = %v, want 999 (matched audiobook)", match.EditionID)
 	}
 }
 
-func TestClient_FindBookByISBN_NoDefaultEdition(t *testing.T) {
-	// A matched book whose nested book object has no default editions set
-	// must yield a nil EditionID — the caller then falls back to no edition.
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		return map[string]any{"editions": []map[string]any{
-			{"book_id": 777, "book": map[string]any{
-				"default_audio_edition_id":    nil,
-				"default_ebook_edition_id":    nil,
-				"default_physical_edition_id": nil,
-			}},
-		}}, nil
-	})
-
-	match, found, err := c.FindBookByISBN(context.Background(), "9780641723445", "")
-	if err != nil {
-		t.Fatalf("FindBookByISBN() error = %v", err)
-	}
-	if !found || match.BookID != 777 {
-		t.Errorf("FindBookByISBN() = (%+v, %v), want BookID 777", match, found)
-	}
-	if match.EditionID != nil {
-		t.Errorf("FindBookByISBN() EditionID = %v, want nil when no default editions are set", match.EditionID)
+func TestEditionReview(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		formats []int
+	}{
+		{"print", []int{1}}, {"ebook", []int{3}}, {"two recordings", []int{2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := newTestServer(t, func(string, map[string]any) (any, error) {
+				var rows []map[string]any
+				for i, f := range tc.formats {
+					rows = append(rows, map[string]any{"id": i + 1, "book_id": 777, "reading_format_id": f})
+				}
+				return map[string]any{"editions": rows}, nil
+			})
+			if _, found, err := c.FindBookByISBN(context.Background(), "9780641723445", ""); found || !errors.Is(err, ErrEditionReview) {
+				t.Fatalf("found %v err %v", found, err)
+			}
+		})
 	}
 }
 
@@ -259,32 +256,6 @@ func TestClient_FindBookByISBN_Error(t *testing.T) {
 	}
 	if found {
 		t.Error("found = true, want false on error")
-	}
-}
-
-// TestClient_FindBookByISBN_EbookFallback verifies the edition-selection
-// fallback chain inside FindBookByISBN: when the book has no
-// default_audio_edition_id, default_ebook_edition_id is used instead.
-func TestClient_FindBookByISBN_EbookFallback(t *testing.T) {
-	_, c := newTestServer(t, func(query string, vars map[string]any) (any, error) {
-		return map[string]any{"editions": []map[string]any{
-			{"book_id": 777, "book": map[string]any{
-				"default_audio_edition_id":    nil,
-				"default_ebook_edition_id":    555,
-				"default_physical_edition_id": 444,
-			}},
-		}}, nil
-	})
-
-	match, found, err := c.FindBookByISBN(context.Background(), "9780641723445", "")
-	if err != nil {
-		t.Fatalf("FindBookByISBN() error = %v", err)
-	}
-	if !found || match.BookID != 777 {
-		t.Errorf("FindBookByISBN() = (%+v, %v), want BookID 777", match, found)
-	}
-	if match.EditionID == nil || *match.EditionID != 555 {
-		t.Errorf("FindBookByISBN() EditionID = %v, want 555 (default_ebook_edition_id fallback)", match.EditionID)
 	}
 }
 
@@ -861,9 +832,9 @@ func TestClient_FindBookByISBN_OnlyQueriesProvidedIDs(t *testing.T) {
 		name, isbn, asin string
 		wantVars         []string
 	}{
-		{name: "asin only", asin: "B08GB58KD5", wantVars: []string{"asin"}},
+		{name: "asin only", asin: "B08GB58KD5", wantVars: []string{"asin", "asinIDs"}},
 		{name: "isbn only", isbn: "9780593135204", wantVars: []string{"isbn"}},
-		{name: "both", isbn: "9780593135204", asin: "B08GB58KD5", wantVars: []string{"asin", "isbn"}},
+		{name: "both", isbn: "9780593135204", asin: "B08GB58KD5", wantVars: []string{"asin", "asinIDs", "isbn"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -882,7 +853,7 @@ func TestClient_FindBookByISBN_OnlyQueriesProvidedIDs(t *testing.T) {
 				if tt.asin == "" && strings.Contains(query, "asin: {") {
 					t.Errorf("query filters on asin with no asin given: %s", query)
 				}
-				return map[string]any{"editions": []map[string]any{{"book_id": 427578, "book": map[string]any{}}}}, nil
+				return map[string]any{"editions": []map[string]any{{"book_id": 427578, "id": 5, "reading_format_id": 2}}}, nil
 			})
 			match, found, err := c.FindBookByISBN(context.Background(), tt.isbn, tt.asin)
 			if err != nil || !found || match.BookID != 427578 {

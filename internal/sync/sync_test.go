@@ -635,7 +635,7 @@ func TestRun(t *testing.T) {
 			},
 		},
 		{
-			name: "no isbn but high-confidence fuzzy match auto-syncs",
+			name: "high-confidence fuzzy match without any default edition needs review",
 			items: []audible.LibraryItem{
 				{ASIN: "A10", Title: "System Collapse (Dramatized Adaptation)", Author: "Martha Wells", IsFinished: true, PercentComplete: 100},
 			},
@@ -645,15 +645,8 @@ func TestRun(t *testing.T) {
 			},
 			matchConfidence: 0.75, // medium
 			check: func(t *testing.T, store *state.Store, fh *fakeHardcover, fn *fakeNotifier, result Result) {
-				if result.Synced != 1 {
-					t.Errorf("Synced = %d, want 1", result.Synced)
-				}
-				got, ok := fh.inserted[888]
-				if !ok {
-					t.Fatalf("inserted = %v, want an entry for book id 888", fh.inserted)
-				}
-				if got.statusID != 3 {
-					t.Errorf("statusID = %d, want 3 (Read)", got.statusID)
+				if result.Unmatched != 1 || len(fh.inserted) != 0 {
+					t.Fatalf("unexpected result %+v", result)
 				}
 			},
 		},

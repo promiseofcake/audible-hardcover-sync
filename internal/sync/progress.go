@@ -71,10 +71,14 @@ func pushExistingProgress(ctx context.Context, d Deps, item audible.LibraryItem,
 // entry to as it moves up, or nil to keep its edition: the entry already
 // has an audiobook, has reads (or they are unknown: readsKnown false), or
 // the book has no audiobook edition. A lookup error only skips the switch.
-func audioEditionFor(ctx context.Context, d Deps, item audible.LibraryItem, existing hardcover.UserBook, bookID int64, reads []int64, readsKnown bool) *int64 {
+func audioEditionFor(ctx context.Context, d Deps, item audible.LibraryItem, existing hardcover.UserBook, match hardcover.BookMatch, reads []int64, readsKnown bool) *int64 {
 	if existing.StatusID != hardcover.StatusWantToRead || existing.Audiobook || !readsKnown || len(reads) > 0 {
 		return nil
 	}
+	if match.EditionID != nil && !match.DefaultEdition {
+		return match.EditionID
+	}
+	bookID := match.BookID
 	editionID, err := d.Hardcover.FindAudioEdition(ctx, bookID)
 	if err != nil {
 		slog.Error("find hardcover audio edition", "asin", item.ASIN, "book_id", bookID, "error", err)

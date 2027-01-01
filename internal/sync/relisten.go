@@ -132,9 +132,10 @@ func continueRelisten(ctx context.Context, d Deps, item audible.LibraryItem, sta
 // Read on finish); Read and Did Not Finish keep their status, rating and
 // dates, getting only progress and re-listen reads. It reports whether
 // Hardcover changed.
-func syncExisting(ctx context.Context, d Deps, item audible.LibraryItem, status state.Status, existing hardcover.UserBook, prior *state.BookState, bookID int64) bool {
+func syncExisting(ctx context.Context, d Deps, item audible.LibraryItem, status state.Status, existing hardcover.UserBook, prior *state.BookState, match hardcover.BookMatch) bool {
+	bookID := match.BookID
 	if existing.StatusID == hardcover.StatusWantToRead {
-		return promoteWantToRead(ctx, d, item, status, existing, bookID)
+		return promoteWantToRead(ctx, d, item, status, existing, match)
 	}
 	// Before the re-listen branch: a Currently Reading entry with a tracked
 	// re-listen (moved off Read by hand) is finished by the status move,
@@ -185,11 +186,11 @@ func persist(d Deps, item audible.LibraryItem, status state.Status, percent floa
 // progress, or Read with the finish date and rating. It reports whether
 // Hardcover was updated. On failure nothing is recorded, so the next sync
 // retries.
-func promoteWantToRead(ctx context.Context, d Deps, item audible.LibraryItem, status state.Status, existing hardcover.UserBook, bookID int64) bool {
+func promoteWantToRead(ctx context.Context, d Deps, item audible.LibraryItem, status state.Status, existing hardcover.UserBook, match hardcover.BookMatch) bool {
 	if status == state.StatusFinished {
-		return moveStatus(ctx, d, item, status, existing, bookID, hardcover.StatusRead, item.Rating, completionDate(item))
+		return moveStatus(ctx, d, item, status, existing, match, hardcover.StatusRead, item.Rating, completionDate(item))
 	}
-	return moveStatus(ctx, d, item, status, existing, bookID, hardcover.StatusCurrentlyReading, nil, nil)
+	return moveStatus(ctx, d, item, status, existing, match, hardcover.StatusCurrentlyReading, nil, nil)
 }
 
 // finishCurrentlyReading marks a book that is Currently Reading on
@@ -211,7 +212,7 @@ func finishCurrentlyReading(ctx context.Context, d Deps, item audible.LibraryIte
 		hold(d, item, why)
 		return false
 	}
-	return moveStatus(ctx, d, item, status, existing, bookID, hardcover.StatusRead, nil, completed)
+	return moveStatus(ctx, d, item, status, existing, hardcover.BookMatch{BookID: bookID}, hardcover.StatusRead, nil, completed)
 }
 
 // moveStatus moves an existing entry forward to statusID, then sets
@@ -219,9 +220,10 @@ func finishCurrentlyReading(ctx context.Context, d Deps, item audible.LibraryIte
 // status change returned. A Want to Read entry without reads is switched to
 // the audiobook edition on the way (see audioEditionFor). It logs the move
 // so Remove can put the entry back.
-func moveStatus(ctx context.Context, d Deps, item audible.LibraryItem, status state.Status, existing hardcover.UserBook, bookID int64, statusID int, rating *int, userDate *time.Time) bool {
+func moveStatus(ctx context.Context, d Deps, item audible.LibraryItem, status state.Status, existing hardcover.UserBook, match hardcover.BookMatch, statusID int, rating *int, userDate *time.Time) bool {
+	bookID := match.BookID
 	priorReads, priorOK := readIDs(ctx, d, item, existing.ID)
-	editionID := audioEditionFor(ctx, d, item, existing, bookID, priorReads, priorOK)
+	editionID := audioEditionFor(ctx, d, item, existing, match, priorReads, priorOK)
 	entry, err := d.Hardcover.UpdateUserBookStatus(ctx, existing.ID, statusID, rating, userDate, editionID)
 	if err != nil {
 		slog.Error("move hardcover book forward", "asin", item.ASIN, "book_id", bookID, "from", existing.StatusID, "to", statusID, "error", err)

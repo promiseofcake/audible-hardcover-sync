@@ -1,9 +1,16 @@
 {
- "ASIN on a second audiobook edition": "right book, wrong edition",
+ "ASIN on a second audiobook edition": "correct",
  "ASIN on the audiobook edition": "correct",
- "Co-author listed first": "missed",
+ "ASIN only as an Audible link": "correct",
+ "Audible link points to print": "correct",
+ "Co-author listed first": "correct",
+ "Duplicate title and author": "correctly left for review",
  "ISBN on the print edition": "correct",
- "Identifiers point at different books": "ambiguous accepted",
- "Only result is the sequel": "wrong book",
- "Search fails on a book that has no match": "lookup failed"
+ "Identifiers point at different books": "correctly left for review",
+ "Only result is another book in the series": "correctly left for review",
+ "Only result is the graphic novel": "correctly left for review",
+ "Only result is the sequel": "correctly left for review",
+ "Regional Audible link and conflicting recording": "correct",
+ "Search fails on a book that has no match": "lookup failed",
+ "Title punctuation and print fallback": "correct"
 }
