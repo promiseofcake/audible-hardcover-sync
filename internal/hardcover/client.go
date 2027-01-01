@@ -249,10 +249,11 @@ func (c *Client) userIDCached(ctx context.Context) (int64, error) {
 	return id, nil
 }
 
-// BookMatch identifies a book and, when known, its audiobook edition.
+// BookMatch identifies a book and, when known, its preferred edition.
 type BookMatch struct {
-	BookID    int64
-	EditionID *int64
+	BookID         int64
+	EditionID      *int64
+	DefaultEdition bool // May be print or ebook. Never switch an existing entry to it blindly.
 }
 
 // ErrEditionReview prevents uncertain matches from falling through to title search.
@@ -262,6 +263,7 @@ var ErrEditionReview = errors.New("missing or conflicting audiobook edition")
 func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMatch, bool, error) {
 	type edition struct {
 		ID     int64
+		ASIN   string
 		BookID int64 `json:"book_id"`
 		Format int   `json:"reading_format_id"`
 	}
@@ -290,7 +292,7 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 		}
 		vars["asinIDs"] = ids
 		mappings = `book_mappings(where: {platform_id: {_eq: 32}, external_id: {_in: $asinIDs}}) {
- book_id edition { id book_id reading_format_id }
+ book_id edition { id book_id asin reading_format_id }
  }`
 		vars["asin"] = asin
 	}
@@ -299,43 +301,67 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 	}
 	query := `query FindByISBNOrASIN(` + strings.Join(params, ", ") + `) {
 		editions(where: {_or: [` + strings.Join(filters, ", ") + `]}) {
- id book_id reading_format_id
+ id book_id asin reading_format_id
  }
  ` + mappings + `
  }`
 	if err := c.do(ctx, query, vars, &out); err != nil {
 		return BookMatch{}, false, err
 	}
+	// Check book identity across every source before accepting even an exact ASIN.
 	var book, audio int64
+	best := 0
+	tied := false
+	consider := func(ed edition, rank int) bool {
+		if ed.BookID == 0 || (book != 0 && book != ed.BookID) {
+			return false
+		}
+		book = ed.BookID
+		if ed.Format != readingFormatAudio {
+			return true
+		}
+		if ed.ID == 0 {
+			return false
+		}
+		if asin != "" && ed.ASIN == asin {
+			rank = 3
+		}
+		if rank > best {
+			best, audio, tied = rank, ed.ID, false
+		} else if rank == best && audio != ed.ID {
+			tied = true
+		}
+		return true
+	}
 	for _, link := range out.BookMappings {
 		if link.BookID == 0 || (book != 0 && book != link.BookID) {
 			return BookMatch{}, false, ErrEditionReview
 		}
 		book = link.BookID
-		if link.Edition != nil {
-			if link.Edition.BookID != book || link.Edition.Format != readingFormatAudio {
-				return BookMatch{}, false, ErrEditionReview
-			}
-			out.Editions = append(out.Editions, *link.Edition)
+		if link.Edition != nil && !consider(*link.Edition, 2) {
+			return BookMatch{}, false, ErrEditionReview
 		}
 	}
 	for _, ed := range out.Editions {
-		if ed.BookID == 0 || (book != 0 && book != ed.BookID) {
+		if !consider(ed, 1) {
 			return BookMatch{}, false, ErrEditionReview
 		}
-		book = ed.BookID
-		if ed.Format == readingFormatAudio {
-			if ed.ID == 0 || (audio != 0 && audio != ed.ID) {
-				return BookMatch{}, false, ErrEditionReview
-			}
-			audio = ed.ID
-		}
+	}
+	if tied {
+		return BookMatch{}, false, ErrEditionReview
 	}
 	if book == 0 {
 		return BookMatch{}, false, nil
 	}
 	if audio == 0 {
-		return BookMatch{}, false, ErrEditionReview
+		id, err := c.FindDefaultEdition(ctx, book)
+		if err != nil {
+			return BookMatch{}, false, err
+		}
+		if id == nil {
+			return BookMatch{}, false, ErrEditionReview
+		}
+		return BookMatch{BookID: book, EditionID: id, DefaultEdition: true}, true, nil
 	}
 	return BookMatch{BookID: book, EditionID: &audio}, true, nil
 }

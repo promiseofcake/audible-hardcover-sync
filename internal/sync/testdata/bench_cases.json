@@ -671,6 +671,148 @@
     }
    },
    "expect": {
+    "book": 3,
+    "edition": 399
+   },
+   "ci": true
+  },
+  {
+   "name": "Audible link points to print",
+   "audible": {
+    "asin": "B07B2FB3MS",
+    "title": "Educated",
+    "author": "Tara Westover"
+   },
+   "catalog": {
+    "books": [
+     {
+      "id": 4,
+      "title": "Educated",
+      "authors": [
+       "Tara Westover"
+      ],
+      "slug": "educated",
+      "default_audio": 42,
+      "default_physical": 41
+     }
+    ],
+    "editions": [
+     {
+      "id": 41,
+      "book_id": 4,
+      "format": "physical",
+      "isbn_13": "9780399590504",
+      "pages": 400
+     },
+     {
+      "id": 42,
+      "book_id": 4,
+      "format": "audio",
+      "audio_seconds": 36000
+     }
+    ],
+    "mappings": [
+     {
+      "book_id": 4,
+      "edition_id": 41,
+      "external_id": "B07B2FB3MS:us"
+     }
+    ],
+    "search": {}
+   },
+   "expect": {
+    "book": 4,
+    "edition": 42
+   },
+   "ci": true
+  },
+  {
+   "name": "Title punctuation and print fallback",
+   "audible": {
+    "asin": "B07B2FB3MS",
+    "title": "Collection: Books 1-8",
+    "author": "Tara Westover"
+   },
+   "catalog": {
+    "books": [
+     {
+      "id": 4,
+      "title": "Collection, Books 1-8",
+      "authors": [
+       "Tara Westover"
+      ],
+      "slug": "educated",
+      "default_physical": 41
+     }
+    ],
+    "editions": [
+     {
+      "id": 41,
+      "book_id": 4,
+      "format": "physical",
+      "isbn_13": "9780399590504",
+      "pages": 400
+     }
+    ],
+    "mappings": [],
+    "search": {
+     "Collection: Books 1-8": [
+      4
+     ]
+    }
+   },
+   "expect": {
+    "book": 4,
+    "edition": 41
+   },
+   "ci": true
+  },
+  {
+   "name": "Duplicate title and author",
+   "audible": {
+    "asin": "B07B2FB3MS",
+    "title": "Collection: Books 1-8",
+    "author": "Tara Westover"
+   },
+   "catalog": {
+    "books": [
+     {
+      "id": 4,
+      "title": "Collection, Books 1-8",
+      "authors": [
+       "Tara Westover"
+      ],
+      "slug": "educated",
+      "default_physical": 41
+     },
+     {
+      "id": 5,
+      "title": "Collection, Books 1-8",
+      "authors": [
+       "Tara Westover"
+      ],
+      "slug": "educated",
+      "default_physical": 41
+     }
+    ],
+    "editions": [
+     {
+      "id": 41,
+      "book_id": 4,
+      "format": "physical",
+      "isbn_13": "9780399590504",
+      "pages": 400
+     }
+    ],
+    "mappings": [],
+    "search": {
+     "Collection: Books 1-8": [
+      4,
+      5
+     ]
+    }
+   },
+   "expect": {
     "ambiguous": true
    },
    "ci": true

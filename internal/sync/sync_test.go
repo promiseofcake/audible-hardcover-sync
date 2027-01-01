@@ -635,7 +635,7 @@ func TestRun(t *testing.T) {
 			},
 		},
 		{
-			name: "high-confidence fuzzy match without audio needs review",
+			name: "high-confidence fuzzy match without any default edition needs review",
 			items: []audible.LibraryItem{
 				{ASIN: "A10", Title: "System Collapse (Dramatized Adaptation)", Author: "Martha Wells", IsFinished: true, PercentComplete: 100},
 			},
@@ -790,12 +790,12 @@ func TestRun(t *testing.T) {
 			},
 		},
 		{
-			name: "fuzzy-matched book passes audio edition from FindAudioEdition to insert",
+			name: "fuzzy-matched book passes audio edition from FindDefaultEdition to insert",
 			items: []audible.LibraryItem{
 				{ASIN: "A19", Title: "System Collapse", Author: "Martha Wells", IsFinished: true, PercentComplete: 100},
 			},
 			// no ISBN — forces the fuzzy fallback path, which resolves the
-			// edition via a separate FindAudioEdition call
+			// edition via a separate FindDefaultEdition call
 			searchResults: map[string][]hardcover.SearchResult{
 				"System Collapse": {{ID: 888, Title: "System Collapse", AuthorNames: []string{"Martha Wells"}}},
 			},
@@ -810,7 +810,7 @@ func TestRun(t *testing.T) {
 					t.Fatalf("inserted = %v, want an entry for book id 888", fh.inserted)
 				}
 				if got.editionID == nil || *got.editionID != 8889 {
-					t.Errorf("editionID = %v, want 8889 (from FindAudioEdition)", got.editionID)
+					t.Errorf("editionID = %v, want 8889 (from FindDefaultEdition)", got.editionID)
 				}
 			},
 		},
@@ -882,7 +882,7 @@ func TestRun(t *testing.T) {
 				fh.searchResults[query] = results
 			}
 			for bookID, ed := range tt.audioEditionByBook {
-				fh.audioEdition[bookID] = ed
+				fh.audioEditionByBook[bookID] = ed
 			}
 			fh.upsertErr = tt.upsertErr
 			fh.searchErr = tt.searchErr

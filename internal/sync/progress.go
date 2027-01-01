@@ -75,7 +75,7 @@ func audioEditionFor(ctx context.Context, d Deps, item audible.LibraryItem, exis
 	if existing.StatusID != hardcover.StatusWantToRead || existing.Audiobook || !readsKnown || len(reads) > 0 {
 		return nil
 	}
-	if match.EditionID != nil {
+	if match.EditionID != nil && !match.DefaultEdition {
 		return match.EditionID
 	}
 	bookID := match.BookID
