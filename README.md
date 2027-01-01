@@ -294,8 +294,10 @@ Finished books**.
 
 ## Sync behavior
 
-- **Matching priority.** The sync matches on ISBN/ASIN exactly first, then
-  falls back to a confidence-scored fuzzy title/author match. The fuzzy
+- **Matching priority.** The sync checks ISBN, ASIN and regional Audible links together.
+  Conflicting books, conflicting recordings and identifiers without a matching
+  audiobook go to **Matches**. If no identifier matches, title search requires
+  a matching normalized title and a default audiobook edition. The fuzzy
   threshold is set under **Setup → Preferences**: Strict (0.95, default),
   Medium (0.75) or Loose (0.55).
 - **Existing entries only move forward.** If a book is already in your
@@ -328,8 +330,7 @@ Finished books**.
 - **New entries get.** When a book is not already on Hardcover, the sync
   inserts it with:
   - Status (Read for finished, Currently Reading for in-progress).
-  - The audiobook edition (matched by Audible ASIN, falling back to any
-    edition with audio duration).
+  - The matched audiobook edition, or the default audiobook for a title match.
   - The finish date from Audible's listening history (finished books only).
   - Your Audible star rating (if you've rated the book on Audible).
   - Listening progress (in-progress books), from Audible's percent complete

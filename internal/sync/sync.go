@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/kbuechl/audible-hardcover-sync/internal/audible"
@@ -260,7 +261,7 @@ func Run(ctx context.Context, d Deps) (Result, error) {
 		// and re-listens, which add a new read (see syncExisting).
 		if existing, hasExisting := userBooks[bookID]; hasExisting {
 			markSynced(d, item, rb)
-			changed := syncExisting(ctx, d, item, status, existing, prior, bookID)
+			changed := syncExisting(ctx, d, item, status, existing, prior, resolved)
 			if prior == nil {
 				// First sight of the book: its evidence starts here.
 				recordEvidence(d, item.ASIN, observe(item, status, nil, existing.LastReadDate), false)
@@ -402,6 +403,9 @@ func resolveBookID(ctx context.Context, d Deps, item audible.LibraryItem, prior 
 		// FindBookByISBN returns book_id AND edition_id (preferred audio)
 		// in a single query — no separate FindDefaultEdition call needed.
 		match, found, err := d.Hardcover.FindBookByISBN(ctx, isbn, item.ASIN)
+		if errors.Is(err, hardcover.ErrEditionReview) {
+			return hardcover.BookMatch{}, nil
+		}
 		if err != nil {
 			return hardcover.BookMatch{}, err
 		}
@@ -421,7 +425,7 @@ func resolveBookID(ctx context.Context, d Deps, item audible.LibraryItem, prior 
 // hardcover.BookMatch (with no error) whenever there's no confident match,
 // routing the item to the unmatched/manual-match flow exactly like a
 // failed ISBN lookup. When a book is matched, it also tries to find the
-// audiobook edition by ASIN (falling back to any edition with audio).
+// default audiobook edition. Missing audio requires manual review.
 func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) (hardcover.BookMatch, error) {
 	results, err := d.Hardcover.SearchBooks(ctx, item.Title, 10)
 	if err != nil {
@@ -436,6 +440,12 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 		author := ""
 		if len(r.AuthorNames) > 0 {
 			author = r.AuthorNames[0]
+			for _, name := range r.AuthorNames {
+				if matcher.NormalizeAuthor(name) == matcher.NormalizeAuthor(item.Author) {
+					author = name
+					break
+				}
+			}
 		}
 		candidates[i] = matcher.CandidateInfo{Title: r.Title, Author: author}
 	}
@@ -445,8 +455,22 @@ func resolveByFuzzyMatch(ctx context.Context, d Deps, item audible.LibraryItem) 
 		return hardcover.BookMatch{}, nil
 	}
 
+	// A high author score can otherwise turn a sequel into a match.
+	titleKey := func(title string) string { return strings.TrimSuffix(matcher.NormalizeTitle(title), ": a novel") }
+	if titleKey(item.Title) == "" || titleKey(item.Title) != titleKey(results[idx].Title) {
+		return hardcover.BookMatch{}, nil
+	}
+	// Equally plausible copies need a person to choose the book.
+	for i, c := range candidates {
+		if i != idx && results[i].ID != results[idx].ID && titleKey(c.Title) == titleKey(item.Title) && matcher.NormalizeAuthor(c.Author) == matcher.NormalizeAuthor(candidates[idx].Author) {
+			return hardcover.BookMatch{}, nil
+		}
+	}
 	bookID := results[idx].ID
 	// Try to find the audiobook edition for this fuzzy-matched book.
-	editionID, _ := d.Hardcover.FindDefaultEdition(ctx, bookID)
+	editionID, err := d.Hardcover.FindAudioEdition(ctx, bookID)
+	if err != nil || editionID == nil {
+		return hardcover.BookMatch{}, err
+	}
 	return hardcover.BookMatch{BookID: bookID, EditionID: editionID}, nil
 }

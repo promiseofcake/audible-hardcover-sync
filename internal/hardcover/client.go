@@ -249,35 +249,30 @@ func (c *Client) userIDCached(ctx context.Context) (int64, error) {
 	return id, nil
 }
 
-// BookMatch holds the result of a book lookup: the book_id (always set
-// when found) and the edition_id (set when an edition was identified —
-// preferred as the audiobook edition, falling back to ebook, then
-// physical, then any edition).
+// BookMatch identifies a book and, when known, its audiobook edition.
 type BookMatch struct {
 	BookID    int64
 	EditionID *int64
 }
 
-// FindBookByISBN resolves a Hardcover book_id and the best edition_id
-// from an exact ISBN-10, ISBN-13, or Audible ASIN match against the
-// editions table. The edition_id is selected from the book's
-// default_audio_edition_id (Hardcover's own curated audio edition),
-// falling back to default_ebook_edition_id, then
-// default_physical_edition_id. This is a single GraphQL round trip —
-// the book lookup and edition selection happen in one query.
+// ErrEditionReview prevents uncertain matches from falling through to title search.
+var ErrEditionReview = errors.New("missing or conflicting audiobook edition")
+
+// FindBookByISBN checks direct identifiers and regional Audible links together.
 func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMatch, bool, error) {
-	var out struct {
-		Editions []struct {
-			BookID int64 `json:"book_id"`
-			Book   struct {
-				DefaultAudioEditionID    *int64 `json:"default_audio_edition_id"`
-				DefaultEbookEditionID    *int64 `json:"default_ebook_edition_id"`
-				DefaultPhysicalEditionID *int64 `json:"default_physical_edition_id"`
-			} `json:"book"`
-		} `json:"editions"`
+	type edition struct {
+		ID     int64
+		BookID int64 `json:"book_id"`
+		Format int   `json:"reading_format_id"`
 	}
-	// Only filter on the identifiers we have: most Audible items carry an
-	// ASIN but no ISBN, and an empty-string filter must never match.
+	var out struct {
+		Editions     []edition
+		BookMappings []struct {
+			BookID  int64 `json:"book_id"`
+			Edition *edition
+		} `json:"book_mappings"`
+	}
+	var mappings string
 	var params, filters []string
 	vars := map[string]any{}
 	if isbn != "" {
@@ -288,29 +283,61 @@ func (c *Client) FindBookByISBN(ctx context.Context, isbn, asin string) (BookMat
 	if asin != "" {
 		params = append(params, "$asin: String!")
 		filters = append(filters, "{asin: {_eq: $asin}}")
+		params = append(params, "$asinIDs: [String!]!")
+		ids := []string{asin}
+		for _, region := range []string{"us", "uk", "ca", "au", "de", "fr", "es", "it", "in", "jp", "br"} {
+			ids = append(ids, asin+":"+region)
+		}
+		vars["asinIDs"] = ids
+		mappings = `book_mappings(where: {platform_id: {_eq: 32}, external_id: {_in: $asinIDs}}) {
+ book_id edition { id book_id reading_format_id }
+ }`
 		vars["asin"] = asin
 	}
 	if len(filters) == 0 {
 		return BookMatch{}, false, nil
 	}
 	query := `query FindByISBNOrASIN(` + strings.Join(params, ", ") + `) {
-		editions(where: {_or: [` + strings.Join(filters, ", ") + `]}, limit: 1) {
-			book_id
-			book {
-				default_audio_edition_id
-				default_ebook_edition_id
-				default_physical_edition_id
-			}
-		}
-	}`
+		editions(where: {_or: [` + strings.Join(filters, ", ") + `]}) {
+ id book_id reading_format_id
+ }
+ ` + mappings + `
+ }`
 	if err := c.do(ctx, query, vars, &out); err != nil {
 		return BookMatch{}, false, err
 	}
-	if len(out.Editions) == 0 {
+	var book, audio int64
+	for _, link := range out.BookMappings {
+		if link.BookID == 0 || (book != 0 && book != link.BookID) {
+			return BookMatch{}, false, ErrEditionReview
+		}
+		book = link.BookID
+		if link.Edition != nil {
+			if link.Edition.BookID != book || link.Edition.Format != readingFormatAudio {
+				return BookMatch{}, false, ErrEditionReview
+			}
+			out.Editions = append(out.Editions, *link.Edition)
+		}
+	}
+	for _, ed := range out.Editions {
+		if ed.BookID == 0 || (book != 0 && book != ed.BookID) {
+			return BookMatch{}, false, ErrEditionReview
+		}
+		book = ed.BookID
+		if ed.Format == readingFormatAudio {
+			if ed.ID == 0 || (audio != 0 && audio != ed.ID) {
+				return BookMatch{}, false, ErrEditionReview
+			}
+			audio = ed.ID
+		}
+	}
+	if book == 0 {
 		return BookMatch{}, false, nil
 	}
-	ed := pickEditionID(out.Editions[0].Book.DefaultAudioEditionID, out.Editions[0].Book.DefaultEbookEditionID, out.Editions[0].Book.DefaultPhysicalEditionID)
-	return BookMatch{BookID: out.Editions[0].BookID, EditionID: ed}, true, nil
+	if audio == 0 {
+		return BookMatch{}, false, ErrEditionReview
+	}
+	return BookMatch{BookID: book, EditionID: &audio}, true, nil
 }
 
 // FindDefaultEdition finds the best edition for a given book_id, using
